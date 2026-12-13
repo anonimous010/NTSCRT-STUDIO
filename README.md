@@ -28,9 +28,11 @@ The app is written in **Rust**, **TypeScript**, and **Tauri**. Its browser build
 
 ## Screenshots
 
-![NTSCRT Studio interface](public/assets/aistudio/image_989c6e24.png)
+## Screenshots
 
-![NTSCRT Studio screenshot](public/assets/aistudio/image_9960b25d.png)
+![NTSCRT Studio example](EXAMPLE1.PNG)
+
+![NTSCRT Studio example](EXAMPLE2.PNG)
 
 ## Download
 
