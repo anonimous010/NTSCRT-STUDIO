@@ -81,6 +81,7 @@ pub struct SignalProcessor {
     prev_sd: Vec<u8>,
     has_prev_sd: bool,
     last_ge: f32,
+    agc_state: f32,
     seed: i32,
 
     y_line: Vec<f32>,
@@ -102,9 +103,36 @@ pub struct SignalProcessor {
     t_i: Vec<f32>,
     t_q: Vec<f32>,
     liq_buf: Vec<f32>,
+    bw_luma: Vec<f32>,
+    bw_hi: Vec<f32>,
+    bw_lag_buf: Vec<f32>,
+    bw_chroma: Vec<f32>,
+    bw_bloom: Vec<f32>,
+    bw_row_tmp: Vec<f32>,
+    bw_grain_row: Vec<f32>,
+    bw_coarse: Vec<f32>,
+    bw_coarse_w: usize,
+    bw_coarse_h: usize,
+    has_bw_lag: bool,
+    hv_sag_state: f32,
+    pub bw_hv_sag_val: f32,
+    scratches: [BwScratch; 10],
 
     rk: [f32; 9],
     rk_p: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BwScratch {
+    active: bool,
+    x: f32,
+    vx: f32,
+    life: i32,
+    dark: bool,
+    alpha: f32,
+    w: u8,
+    phase: f32,
+    chatter: bool,
 }
 
 impl SignalProcessor {
@@ -116,6 +144,7 @@ impl SignalProcessor {
             prev_sd: Vec::new(),
             has_prev_sd: false,
             last_ge: 0.0,
+            agc_state: 128.0,
             seed: 1,
             y_line: Vec::new(),
             i_line: Vec::new(),
@@ -136,6 +165,20 @@ impl SignalProcessor {
             t_i: Vec::new(),
             t_q: Vec::new(),
             liq_buf: Vec::new(),
+            bw_luma: Vec::new(),
+            bw_hi: Vec::new(),
+            bw_lag_buf: Vec::new(),
+            bw_chroma: Vec::new(),
+            bw_bloom: Vec::new(),
+            bw_row_tmp: Vec::new(),
+            bw_grain_row: Vec::new(),
+            bw_coarse: Vec::new(),
+            bw_coarse_w: 8,
+            bw_coarse_h: 8,
+            has_bw_lag: false,
+            hv_sag_state: 0.0,
+            bw_hv_sag_val: 0.0,
+            scratches: [BwScratch::default(); 10],
             rk: [0.0; 9],
             rk_p: 0.0,
         };
@@ -173,16 +216,32 @@ impl SignalProcessor {
         self.t_i.resize(len, 0.0);
         self.t_q.resize(len, 0.0);
         self.liq_buf.resize(h, 0.0);
+        self.bw_luma.resize(w * h, 0.0);
+        self.bw_hi.resize(w * h, 0.0);
+        self.bw_lag_buf.resize(w * h, 0.0);
+        self.bw_chroma.resize(w * h, 0.0);
+        self.bw_bloom.resize(w.max(h), 0.0);
+        self.bw_row_tmp.resize(w, 0.0);
+        self.bw_grain_row.resize(w, 0.0);
+        self.bw_coarse_w = ((w >> 1) + 2).max(8);
+        self.bw_coarse_h = ((h >> 1) + 2).max(8);
+        self.bw_coarse.resize(self.bw_coarse_w * self.bw_coarse_h, 0.0);
+        self.has_bw_lag = false;
     }
 
     #[inline(always)]
-    fn rnd(&mut self) -> f32 {
-        let s = self.seed.wrapping_add(0x6D2B_79F5u32 as i32);
-        self.seed = s;
+    fn rnd_seed(seed: &mut i32) -> f32 {
+        let s = (*seed).wrapping_add(0x6D2B_79F5u32 as i32);
+        *seed = s;
         let su = s as u32;
         let mut t = (su ^ (su >> 15)).wrapping_mul(1 | su);
         t = (t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t))) ^ t;
         ((t ^ (t >> 14)) as f32) / 4_294_967_296.0
+    }
+
+    #[inline(always)]
+    fn rnd(&mut self) -> f32 {
+        Self::rnd_seed(&mut self.seed)
     }
 
     fn ring_filter(rk: &mut [f32; 9], rk_p: &mut f32, a: &[f32], o: &mut [f32], w: usize, amt: f32, per: f32) {
@@ -268,6 +327,23 @@ impl SignalProcessor {
         let hd = (self.rnd() - 0.5) * 360.0;
         let ilace = a.interlace.round() as i32;
         let f_odd = (frame_idx & 1) as usize;
+
+        let mut v_jit_off: isize = 0;
+        if glitch_on && a.jit_v > 0.0 {
+            let r_gate = self.rnd();
+            if r_gate < 0.45 + a.jit_v * 0.45 {
+                let r_off = self.rnd();
+                v_jit_off = ((r_off - 0.5) * a.jit_v * (h as f32 * 0.04).max(2.0)).round() as isize;
+            }
+        }
+
+        let agc_amt = if ntsc_on { a.agc_pump } else { 0.0 };
+        let agc_gain = if agc_amt > 0.0 {
+            (1.0 + ((118.0 - self.agc_state) / 145.0) * agc_amt).clamp(0.74, 1.38)
+        } else {
+            1.0
+        };
+        let mut frame_y_accum = 0.0f32;
 
         let mut ov_y0 = 0.0f32;
         let mut ov_h = 0.0f32;
@@ -423,7 +499,7 @@ impl SignalProcessor {
         let mut ge = 0.0f32;
 
         for y in 0..h {
-            let mut sy = y as isize;
+            let mut sy = (y as isize + v_jit_off).clamp(0, h as isize - 1);
             let mut bar = false;
             let mut vedge = false;
             let mut row_black = false;
@@ -701,6 +777,20 @@ impl SignalProcessor {
                     self.p_comp[..w].copy_from_slice(&self.c_sig[..w]);
                 }
 
+                if a.cross_color > 0.0 && w > 3 {
+                    let ps_c = if ((y & 1) ^ f_odd) != 0 { -1.0f32 } else { 1.0f32 };
+                    let cc_gain = a.cross_color * 0.85 * g_mul;
+                    for x in 2..(w - 1) {
+                        let hf = self.y_line[x] - 0.5 * (self.y_line[x - 2] + self.y_line[x + 1]);
+                        if hf.abs() > 10.0 {
+                            let k = x % 3;
+                            let leak = hf * cc_gain * ps_c;
+                            self.i_line[x] += leak * cos3[k];
+                            self.q_line[x] += leak * sin3[k];
+                        }
+                    }
+                }
+
                 if sm > 0.0 {
                     let al = 1.0 - sm;
                     for x in 1..w {
@@ -799,6 +889,26 @@ impl SignalProcessor {
                         self.t_q[x] = self.t_q[x - 1] + (self.t_q[x] - self.t_q[x - 1]) * al;
                     }
                 }
+                if a.chroma_sub > 0.0 {
+                    let step_w = (((2.0 + a.chroma_sub * 5.0) * sx).round() as usize).max(2);
+                    let mut x = 0;
+                    while x < w {
+                        let end = (x + step_w).min(w);
+                        let (mut si, mut sq) = (0.0f32, 0.0f32);
+                        for k in x..end {
+                            si += self.t_i[k];
+                            sq += self.t_q[k];
+                        }
+                        let inv = 1.0 / (end - x) as f32;
+                        let avg_i = si * inv;
+                        let avg_q = sq * inv;
+                        for k in x..end {
+                            self.t_i[k] += (avg_i - self.t_i[k]) * a.chroma_sub;
+                            self.t_q[k] += (avg_q - self.t_q[k]) * a.chroma_sub;
+                        }
+                        x += step_w;
+                    }
+                }
                 let ang = (a.cph + (self.rnd() - 0.5) * a.cphn * (1.0 + gen * 0.5) * 40.0) * PI / 180.0;
                 let ca = ang.cos();
                 let sa = ang.sin();
@@ -830,6 +940,42 @@ impl SignalProcessor {
                     self.y_line[x] += v1 * ln;
                     self.i_line[x] += v2 * cn;
                     self.q_line[x] += v3 * cn;
+                }
+                if a.oxide_drop > 0.0 && self.rnd() < a.oxide_drop * 0.14 * g_mul {
+                    let x0 = (self.rnd() * w as f32) as usize;
+                    let len = 6 + (self.rnd() * 34.0 * sx) as usize;
+                    let end = w.min(x0 + len);
+                    let bright_spike = self.rnd() < 0.6;
+                    let tint_i = (self.rnd() - 0.5) * 140.0 * a.oxide_drop;
+                    let tint_q = (self.rnd() - 0.5) * 140.0 * a.oxide_drop;
+                    for x in x0..end {
+                        let env = 1.0 - (x - x0) as f32 / len as f32;
+                        if bright_spike {
+                            self.y_line[x] = (self.y_line[x] + 165.0 * env).min(255.0);
+                        } else {
+                            self.y_line[x] *= 1.0 - 0.85 * env;
+                        }
+                        self.i_line[x] += tint_i * env;
+                        self.q_line[x] += tint_q * env;
+                    }
+                }
+                if agc_amt > 0.0 {
+                    let step = (w >> 4).max(1);
+                    let mut row_sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    let mut x = 0;
+                    while x < w {
+                        row_sum += self.y_line[x];
+                        cnt += 1;
+                        x += step;
+                    }
+                    frame_y_accum += row_sum / cnt.max(1) as f32;
+                    if (agc_gain - 1.0).abs() > f32::EPSILON {
+                        let row_agc = agc_gain + ((y as f32 / h as f32) * 3.14 + t * 2.0).sin() * 0.02 * agc_amt;
+                        for x in 0..w {
+                            self.y_line[x] *= row_agc;
+                        }
+                    }
                 }
                 if band_w > 0.0 {
                     self.mk_noise(w, per, 1.0 + a.tna * 14.0, 0.0);
@@ -1097,8 +1243,548 @@ impl SignalProcessor {
             self.prev_sd[..w * h * 4].copy_from_slice(&sd[..w * h * 4]);
             self.has_prev_sd = true;
         }
+        if agc_amt > 0.0 {
+            let avg_y = frame_y_accum / h.max(1) as f32;
+            self.agc_state = self.agc_state * 0.82 + avg_y * 0.18;
+        }
         self.last_ge = ge / h as f32;
+
+        if a.bw_on > 0.5 {
+            let t64 = t as f64;
+            let has_active_ev = evs.iter().any(|e| t64 >= e.start && (e.len <= 0.0 || t64 < e.start + e.len));
+            let had_prior = ntsc_on || glitch_on || has_active_ev;
+            self.apply_vintage_bw(sd, had_prior, t, frame_idx, a);
+        } else {
+            self.bw_hv_sag_val = 0.0;
+        }
+
         &self.buf
+    }
+
+    fn apply_vintage_bw(&mut self, sd: &[u8], had_prior: bool, t: f32, frame_idx: u32, a: &NtscrtParams) {
+        let w = self.dw;
+        let h = self.dh;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let scale_x = w as f32 / 320.0;
+
+        let era = a.bw_era.round() as i32;
+        let tint = a.bw_tint.round() as i32;
+        let grain_amt = a.bw_grain;
+        let coarse_amt = a.bw_coarse_grain;
+        let big_spots_amt = a.bw_big_spots;
+        let scratch_amt = a.bw_scratch;
+        let ortho_amt = a.bw_ortho;
+        let vid_lag_amt = a.bw_vidicon_lag;
+        let shading_amt = a.bw_shading;
+        let halation_amt = a.bw_halation;
+        let if_bw_amt = a.bw_if_bw;
+        let ring_amt = a.bw_ring;
+        let ghost_amt = a.bw_ghost;
+        let impulse_amt = a.bw_impulse;
+        let crawl_amt = a.bw_mono_crawl;
+        let rf_beat_amt = a.bw_rf_beat;
+        let hum_bar_amt = a.bw_hum_bar;
+        let hv_sag_amt = a.bw_hv_sag;
+        let flicker_amt = a.bw_flicker;
+        let weave_amt = a.bw_weave;
+        let contrast = a.bw_contrast;
+        let fade = a.bw_fade;
+        let vig_amt = a.bw_vig;
+
+        // 1. Sync oscillator drift, gate weave & 60Hz S-deflection
+        let wx = if weave_amt > 0.0 {
+            (t * 5.7).sin() * weave_amt * 1.3 + (Self::rnd_seed(&mut self.seed) - 0.5) * weave_amt * 1.4
+        } else {
+            0.0
+        };
+        let wy = if weave_amt > 0.0 {
+            ((t * 4.3).cos() * weave_amt * 1.0 + (Self::rnd_seed(&mut self.seed) - 0.5) * weave_amt * 1.1).round() as isize
+        } else {
+            0
+        };
+        let flicker = if flicker_amt > 0.0 {
+            1.0 + flicker_amt
+                * ((t * 41.0).sin() * 0.045
+                    + (t * 17.3).sin() * 0.03
+                    + (Self::rnd_seed(&mut self.seed) - 0.5) * 0.075)
+        } else {
+            1.0
+        };
+
+        // Spectral sensitivity: 1940s Iconoscope (blue-green heavy) vs Rec.601 / NTSC 1953
+        let (wr, wg, wb) = if era == 0 {
+            (0.15f32, 0.58f32, 0.27f32)
+        } else {
+            (0.299f32, 0.587f32, 0.114f32)
+        };
+
+        let inv_hw = 2.0 / w as f32;
+        let inv_hh = 2.0 / h as f32;
+        let total = w * h;
+
+        // Stage A: Luma conversion + H-sync phase wobble + 60Hz S-bend + Iconoscope shading + Vidicon lag
+        let lag_decay = 0.35 + vid_lag_amt * 0.54;
+        let lag_mix = vid_lag_amt * 0.65;
+        let need_crawl = crawl_amt > 0.01;
+        let s_bend_amp = hum_bar_amt * 2.2 * scale_x;
+        let s_bend_phase = t * 1.15;
+        let h_sync_amp = weave_amt * 1.4 * scale_x;
+
+        {
+            let src = if had_prior { &self.buf } else { sd };
+            for y in 0..h {
+                let sy = (y as isize + wy).clamp(0, h as isize - 1) as usize;
+                let row_off = sy * w * 4;
+                let out_row = y * w;
+                let ny = (y as f32 + 0.5) * inv_hh - 1.0;
+
+                let row_s = if s_bend_amp > 0.0 {
+                    ((y as f32 / h as f32) * 6.2832 + s_bend_phase).sin() * s_bend_amp
+                } else {
+                    0.0
+                };
+                let row_jit = if h_sync_amp > 0.0 {
+                    (Self::rnd_seed(&mut self.seed) - 0.5) * h_sync_amp
+                } else {
+                    0.0
+                };
+                let row_dx = (wx + row_s + row_jit).round() as isize;
+
+                for x in 0..w {
+                    let sx = (x as isize + row_dx).clamp(0, w as isize - 1) as usize;
+                    let p = row_off + sx * 4;
+                    let r = src[p] as f32;
+                    let g = src[p + 1] as f32;
+                    let b = src[p + 2] as f32;
+                    let mut lum = wr * r + wg * g + wb * b;
+
+                    if need_crawl {
+                        let ci = 0.596 * r - 0.274 * g - 0.322 * b;
+                        let cq = 0.211 * r - 0.523 * g + 0.312 * b;
+                        self.bw_chroma[out_row + x] = ci.abs() + cq.abs();
+                    }
+
+                    if shading_amt > 0.01 {
+                        let nx = (x as f32 + 0.5) * inv_hw - 1.0;
+                        let asym = (nx * 0.28 - ny * 0.34 - 0.25 * (nx * nx + ny * ny)) * shading_amt;
+                        lum *= (1.0 + asym).clamp(0.45, 1.25);
+                    }
+
+                    self.bw_luma[out_row + x] = lum;
+                }
+            }
+        }
+
+        // Vidicon comet-tailing / temporal persistence
+        if vid_lag_amt > 0.01 {
+            if !self.has_bw_lag {
+                self.bw_lag_buf[..total].copy_from_slice(&self.bw_luma[..total]);
+                self.has_bw_lag = true;
+            } else {
+                for i in 0..total {
+                    let v = self.bw_luma[i];
+                    let mut lg = self.bw_lag_buf[i] * lag_decay;
+                    if v > 145.0 && v > lg {
+                        lg = v;
+                    }
+                    self.bw_lag_buf[i] = lg;
+                    if lg > v && lg > 110.0 {
+                        self.bw_luma[i] = v + (lg - v) * lag_mix;
+                    }
+                }
+            }
+        } else {
+            self.has_bw_lag = false;
+        }
+
+        // Stage B: Image Orthicon Dark Halo & 2D Tube Halation
+        if ortho_amt > 0.01 || halation_amt > 0.01 {
+            for i in 0..total {
+                let v = self.bw_luma[i];
+                self.bw_hi[i] = if v > 195.0 { (v - 195.0) * 2.2 } else { 0.0 };
+            }
+            for y in 0..h {
+                let row = y * w;
+                let mut acc = 0.0f32;
+                for x in 0..w {
+                    acc = acc * 0.78 + self.bw_hi[row + x] * 0.22;
+                    self.bw_bloom[x] = acc;
+                }
+                acc = 0.0;
+                for x in (0..w).rev() {
+                    acc = acc * 0.78 + self.bw_hi[row + x] * 0.22;
+                    self.bw_hi[row + x] = (self.bw_bloom[x] + acc) * 0.5;
+                }
+            }
+            for x in 0..w {
+                let mut acc = 0.0f32;
+                for y in 0..h {
+                    let idx = y * w + x;
+                    acc = acc * 0.74 + self.bw_hi[idx] * 0.26;
+                    self.bw_bloom[y] = acc;
+                }
+                acc = 0.0;
+                for y in (0..h).rev() {
+                    let idx = y * w + x;
+                    acc = acc * 0.74 + self.bw_hi[idx] * 0.26;
+                    self.bw_hi[idx] = (self.bw_bloom[y] + acc) * 0.5;
+                }
+            }
+            let o_mix = ortho_amt * 1.15;
+            let h_mix = halation_amt * 0.68;
+            for i in 0..total {
+                let v = self.bw_luma[i];
+                let glow = self.bw_hi[i];
+                let mut nv = v + glow * h_mix;
+                if o_mix > 0.01 && glow > 2.5 && v < 208.0 {
+                    let dark_mask = (1.0 - (v - 95.0).max(0.0) / 115.0).max(0.15);
+                    nv -= glow * o_mix * dark_mask;
+                }
+                self.bw_luma[i] = nv.clamp(0.0, 255.0);
+            }
+        }
+
+        // Stage C: RF & IF Channel
+        let if_alpha = if if_bw_amt > 0.01 {
+            1.0 - (if_bw_amt * 0.68).min(0.72)
+        } else {
+            1.0
+        };
+        let peak_gain = ring_amt * 1.15;
+        let ghost_delay = (11.0 * scale_x).round().max(2.0) as usize;
+        let ghost_scale = ghost_amt * 0.48;
+        let f_odd = (frame_idx & 1) as usize;
+
+        for y in 0..h {
+            let row = y * w;
+            self.bw_row_tmp[..w].copy_from_slice(&self.bw_luma[row..row + w]);
+
+            if if_alpha < 0.999 {
+                let mut lp = self.bw_row_tmp[0];
+                for x in 1..w {
+                    lp += (self.bw_row_tmp[x] - lp) * if_alpha;
+                    self.bw_row_tmp[x] = lp;
+                }
+                lp = self.bw_row_tmp[w - 1];
+                for x in (0..w.saturating_sub(1)).rev() {
+                    lp += (self.bw_row_tmp[x] - lp) * if_alpha;
+                    self.bw_row_tmp[x] = lp;
+                }
+            }
+
+            if peak_gain > 0.01 && w > 3 {
+                let mut ring_carry = 0.0f32;
+                let mut prev = self.bw_row_tmp[0];
+                for x in 1..(w - 1) {
+                    let cur = self.bw_row_tmp[x];
+                    let edge = cur - prev;
+                    prev = cur;
+                    ring_carry = ring_carry * -0.42 + edge * peak_gain * 0.55;
+                    self.bw_luma[row + x] = cur + ring_carry + edge * peak_gain * 0.25;
+                }
+            } else {
+                self.bw_luma[row..row + w].copy_from_slice(&self.bw_row_tmp[..w]);
+            }
+
+            if ghost_scale.abs() > 0.01 && ghost_delay < w {
+                for x in ghost_delay..w {
+                    self.bw_luma[row + x] += ghost_scale * self.bw_row_tmp[x - ghost_delay];
+                }
+            }
+
+            if need_crawl {
+                let phase_shift = ((y & 1) ^ f_odd) as f32 * 1.5;
+                let crawl_gain = crawl_amt * 0.36;
+                for x in 0..w {
+                    let cm = self.bw_chroma[row + x];
+                    if cm > 16.0 {
+                        let pat = ((x as f32 + phase_shift) % 3.0) - 1.0;
+                        self.bw_luma[row + x] += pat * cm * crawl_gain;
+                    }
+                }
+            }
+
+            if hum_bar_amt > 0.01 {
+                let yn = y as f32 / h as f32;
+                let hum_wave = (yn * 6.2832 - t * 0.85).sin() * 0.7 + (yn * 12.5664 - t * 1.7).sin() * 0.3;
+                let hum_mul = 1.0 + hum_bar_amt * 0.16 * hum_wave;
+                for x in 0..w {
+                    self.bw_luma[row + x] *= hum_mul;
+                }
+            }
+
+            if rf_beat_amt > 0.01 {
+                let beat_amp = rf_beat_amt * 16.0;
+                let ph = y as f32 * 0.72 + t * 5.2;
+                let buzz = (y as f32 * 2.15 + t * 44.0).sin() * rf_beat_amt * 7.0;
+                for x in 0..w {
+                    self.bw_luma[row + x] += (x as f32 * 0.44 + ph).sin() * beat_amp + buzz;
+                }
+            }
+
+            if impulse_amt > 0.01 && w > 8 && Self::rnd_seed(&mut self.seed) < impulse_amt * 0.24 {
+                let spikes = 1 + (Self::rnd_seed(&mut self.seed) * 2.0) as usize;
+                for _ in 0..spikes {
+                    let x0 = (Self::rnd_seed(&mut self.seed) * (w - 6) as f32) as usize;
+                    let len = 2 + (Self::rnd_seed(&mut self.seed) * 11.0 * scale_x) as usize;
+                    let end = (w - 3).min(x0 + len);
+                    let depth = 0.65 + Self::rnd_seed(&mut self.seed) * 0.35;
+                    for x in x0..end {
+                        let env = 1.0 - (x - x0) as f32 / (len.max(1) as f32);
+                        self.bw_luma[row + x] *= 1.0 - depth * (0.5 + 0.5 * env);
+                    }
+                    let tail_end = w.min(end + 3);
+                    for x in end..tail_end {
+                        let nv = self.bw_luma[row + x] + 75.0 * (1.0 - (x - end) as f32 / 3.0) * impulse_amt;
+                        self.bw_luma[row + x] = nv.min(255.0);
+                    }
+                }
+            }
+        }
+
+        // Stage D: Dense Silver / RF Grain ("granito") + Contrast, Setup & Vignette
+        let cw = self.bw_coarse_w;
+        let ch = self.bw_coarse_h;
+        if coarse_amt > 0.01 {
+            let c_len = cw * ch;
+            for i in 0..c_len {
+                let r1 = Self::rnd_seed(&mut self.seed);
+                let r2 = Self::rnd_seed(&mut self.seed);
+                let r3 = Self::rnd_seed(&mut self.seed);
+                self.bw_coarse[i] = (r1 + r2 + r3 - 1.5) * 0.92;
+            }
+            for cy in 0..ch {
+                let ro = cy * cw;
+                let mut prev = 0.0f32;
+                for cx in 0..cw {
+                    let v = self.bw_coarse[ro + cx] * 0.72 + prev * 0.28;
+                    self.bw_coarse[ro + cx] = v;
+                    prev = v;
+                }
+            }
+        }
+
+        self.bw_grain_row[..w].fill(0.0);
+        let floor = fade * 108.0;
+        let scale = 1.0 - fade * 0.42;
+        let soft_clip = if era == 1 { 0.26f32 } else { 0.16f32 };
+        let g_amp = grain_amt * 50.0;
+        let cg_amp = coarse_amt * 56.0;
+        let mut avg_sum = 0.0f64;
+
+        for y in 0..h {
+            let row = y * w;
+            let ny = (y as f32 + 0.5) * inv_hh - 1.0;
+            let ny2 = ny * ny;
+            let cy_f = (y as f32 * 0.5) % (ch as f32 - 1.001);
+            let cy0 = cy_f as usize;
+            let cfy = cy_f - cy0 as f32;
+            let mut prev_g = 0.0f32;
+
+            for x in 0..w {
+                let mut v = ((self.bw_luma[row + x] - 128.0) * contrast + 128.0) * flicker;
+                if v > 205.0 {
+                    let ex = v - 205.0;
+                    v = 205.0 + ex / (1.0 + ex * soft_clip * 0.025);
+                }
+                if v < 0.0 {
+                    v = 0.0;
+                }
+                v = floor + v * scale;
+
+                if vig_amt > 0.0 {
+                    let nx = (x as f32 + 0.5) * inv_hw - 1.0;
+                    v *= (1.0 - vig_amt * 0.42 * (nx * nx + ny2)).max(0.22);
+                }
+
+                avg_sum += v as f64;
+                let norm = v * 0.00392157;
+                let mid_w = (1.0 - (norm - 0.46) * (norm - 0.46) * 1.7).max(0.26);
+
+                if cg_amp > 0.0 {
+                    let cx_f = (x as f32 * 0.5) % (cw as f32 - 1.001);
+                    let cx0 = cx_f as usize;
+                    let cfx = cx_f - cx0 as f32;
+                    let c00 = self.bw_coarse[cy0 * cw + cx0];
+                    let c10 = self.bw_coarse[cy0 * cw + cx0 + 1];
+                    let c01 = self.bw_coarse[(cy0 + 1) * cw + cx0];
+                    let c11 = self.bw_coarse[(cy0 + 1) * cw + cx0 + 1];
+                    let coarse = (c00 * (1.0 - cfx) + c10 * cfx) * (1.0 - cfy)
+                        + (c01 * (1.0 - cfx) + c11 * cfx) * cfy;
+                    v += coarse * cg_amp * mid_w;
+                }
+
+                if g_amp > 0.0 {
+                    let r1 = Self::rnd_seed(&mut self.seed);
+                    let r2 = Self::rnd_seed(&mut self.seed);
+                    let raw = (r1 + r2 - 1.0) * 1.28;
+                    let clump = raw * 0.58 + prev_g * 0.24 + self.bw_grain_row[x] * 0.18;
+                    prev_g = clump;
+                    self.bw_grain_row[x] = clump;
+                    v += clump * g_amp * mid_w;
+                }
+
+                self.bw_luma[row + x] = v.clamp(0.0, 255.0);
+            }
+        }
+
+        // Track average luma for CRT HV Regulation Sag
+        let frame_norm = (avg_sum / (total.max(1) as f64 * 255.0)).clamp(0.0, 1.0) as f32;
+        self.hv_sag_state = self.hv_sag_state * 0.72 + frame_norm * 0.28;
+        self.bw_hv_sag_val = self.hv_sag_state * hv_sag_amt * 0.075;
+
+        // Stage E: Vertical film scratches
+        if scratch_amt > 0.02 {
+            let max_active = ((scratch_amt * 6.0).round() as usize).clamp(1, 10);
+            for s_idx in 0..max_active {
+                let mut sc = self.scratches[s_idx];
+                if !sc.active || sc.life <= 0 {
+                    if Self::rnd_seed(&mut self.seed) < 0.055 * scratch_amt + 0.015 {
+                        let rx = Self::rnd_seed(&mut self.seed);
+                        let rvx = Self::rnd_seed(&mut self.seed);
+                        let rlife = Self::rnd_seed(&mut self.seed);
+                        let rdark = Self::rnd_seed(&mut self.seed);
+                        let ralpha = Self::rnd_seed(&mut self.seed);
+                        let rw = Self::rnd_seed(&mut self.seed);
+                        let rph = Self::rnd_seed(&mut self.seed);
+                        let rch = Self::rnd_seed(&mut self.seed);
+                        self.scratches[s_idx] = BwScratch {
+                            active: true,
+                            x: 0.04 + rx * 0.92,
+                            vx: (rvx - 0.5) * 0.0032,
+                            life: 12 + (rlife * 70.0) as i32,
+                            dark: rdark < 0.70,
+                            alpha: (0.14 + ralpha * 0.36) * scratch_amt,
+                            w: if rw < 0.22 { 2 } else { 1 },
+                            phase: rph * 6.28,
+                            chatter: rch < 0.28,
+                        };
+                    }
+                    continue;
+                }
+                let rjit = Self::rnd_seed(&mut self.seed);
+                sc.x += sc.vx + (rjit - 0.5) * 0.0012;
+                sc.life -= 1;
+                if sc.x < 0.01 || sc.x > 0.99 {
+                    sc.active = false;
+                    self.scratches[s_idx] = sc;
+                    continue;
+                }
+                self.scratches[s_idx] = sc;
+
+                let base_x = (sc.x * (w - 1) as f32).round() as isize;
+                let target = if sc.dark { 14.0f32 } else { 244.0f32 };
+                let full_h = Self::rnd_seed(&mut self.seed) < 0.65;
+                let r_ys = Self::rnd_seed(&mut self.seed);
+                let r_ye = Self::rnd_seed(&mut self.seed);
+                let y_start = if full_h { 0 } else { (r_ys * h as f32 * 0.5) as usize };
+                let y_end = if full_h {
+                    h
+                } else {
+                    h.min(y_start + (h as f32 * (0.20 + r_ye * 0.55)) as usize)
+                };
+                for y in y_start..y_end {
+                    if sc.chatter && ((y >> 2) & 1) == 1 && Self::rnd_seed(&mut self.seed) < 0.65 {
+                        continue;
+                    }
+                    if Self::rnd_seed(&mut self.seed) < 0.07 {
+                        continue;
+                    }
+                    let jx = base_x + ((y as f32 * 0.035 + sc.phase).sin() * 0.8).round() as isize;
+                    if jx < 0 || jx >= w as isize {
+                        continue;
+                    }
+                    let jxu = jx as usize;
+                    let idx = y * w + jxu;
+                    self.bw_luma[idx] = self.bw_luma[idx] * (1.0 - sc.alpha) + target * sc.alpha;
+                    if sc.w > 1 && jxu + 1 < w {
+                        let a2 = sc.alpha * 0.45;
+                        self.bw_luma[idx + 1] = self.bw_luma[idx + 1] * (1.0 - a2) + target * a2;
+                    }
+                }
+            }
+        }
+
+        // Stage F: Rare, Truly Irregular Asymmetric Film Stains ("manchas raras, nada de círculos perfectos")
+        if big_spots_amt > 0.04 && w > 14 && h > 14 {
+            let trigger_chance = 0.28 * big_spots_amt + if big_spots_amt > 0.7 { 0.25 } else { 0.0 };
+            if Self::rnd_seed(&mut self.seed) < trigger_chance {
+                let stain_count = 1 + (Self::rnd_seed(&mut self.seed) * (1.0 + big_spots_amt * 2.5)) as usize;
+                for s in 0..stain_count {
+                    let is_giant = Self::rnd_seed(&mut self.seed) < 0.28 * big_spots_amt;
+                    let is_dark = Self::rnd_seed(&mut self.seed) < 0.68;
+                    let r_rad = Self::rnd_seed(&mut self.seed);
+                    let rad = (if is_giant {
+                        3.5 + r_rad * 6.5
+                    } else {
+                        1.4 + r_rad * 2.4
+                    }) * scale_x.max(0.8);
+                    let cx = 6.0 + Self::rnd_seed(&mut self.seed) * (w - 12) as f32;
+                    let cy = 6.0 + Self::rnd_seed(&mut self.seed) * (h - 12) as f32;
+                    let ax = rad * (0.55 + Self::rnd_seed(&mut self.seed) * 1.1);
+                    let ay = rad * (0.45 + Self::rnd_seed(&mut self.seed) * 1.0);
+                    let skew = (Self::rnd_seed(&mut self.seed) - 0.5) * 0.9;
+                    let r_cv = Self::rnd_seed(&mut self.seed);
+                    let core_val = if is_dark { 12.0 + r_cv * 28.0 } else { 220.0 + r_cv * 30.0 };
+                    let r_al = Self::rnd_seed(&mut self.seed);
+                    let base_alpha = (0.35 + r_al * 0.48) * (0.35 + big_spots_amt * 0.75).min(1.0);
+
+                    let x0 = ((cx - ax * 1.6).floor() as isize).max(0) as usize;
+                    let x1 = ((cx + ax * 1.6).ceil() as isize).min(w as isize - 1) as usize;
+                    let y0 = ((cy - ay * 1.6).floor() as isize).max(0) as usize;
+                    let y1 = ((cy + ay * 1.6).ceil() as isize).min(h as isize - 1) as usize;
+                    let inv_ax = 1.0 / ax.max(0.6);
+                    let inv_ay = 1.0 / ay.max(0.6);
+                    let phase_seed = (frame_idx.wrapping_mul(73).wrapping_add((s as u32).wrapping_mul(139))) as i32;
+
+                    for py in y0..=y1 {
+                        let dy = (py as f32 - cy) * inv_ay;
+                        let row = py * w;
+                        for px in x0..=x1 {
+                            let dx = ((px as f32 - cx) + (py as f32 - cy) * skew) * inv_ax;
+                            let mut hsh = ((px as i32).wrapping_add(phase_seed)
+                                ^ (py as i32).wrapping_mul(374_761_393)) as u32;
+                            hsh = hsh.wrapping_mul(668_265_263);
+                            hsh = (hsh ^ (hsh >> 13)).wrapping_mul(1_274_126_177);
+                            let n = ((hsh ^ (hsh >> 16)) & 255) as f32 / 255.0;
+                            let warped = dx.abs() * 0.68
+                                + dy.abs() * 0.68
+                                + (dx * dx + dy * dy) * 0.35
+                                + (n - 0.45) * 0.72;
+                            if warped < 1.05 {
+                                let soft = if warped < 0.45 {
+                                    1.0
+                                } else {
+                                    (1.05 - warped) / 0.6
+                                };
+                                let wgt = base_alpha * soft * (0.65 + 0.35 * n);
+                                let idx = row + px;
+                                self.bw_luma[idx] = self.bw_luma[idx] * (1.0 - wgt) + core_val * wgt;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage G: Output Phosphor / Film Stock Tone (#DCE6F2 for authentic P4 CRT phosphor)
+        let (tr, tg, tb) = match tint {
+            1 => (0.909f32, 0.950f32, 1.000f32),
+            2 => (1.05f32, 1.01f32, 0.91f32),
+            3 => (1.10f32, 0.98f32, 0.81f32),
+            _ => (1.00f32, 1.00f32, 1.00f32),
+        };
+
+        for p in 0..total {
+            let v = self.bw_luma[p];
+            let o = p * 4;
+            self.buf[o] = clamp_u8(v * tr);
+            self.buf[o + 1] = clamp_u8(v * tg);
+            self.buf[o + 2] = clamp_u8(v * tb);
+            self.buf[o + 3] = 255;
+        }
     }
 }
 

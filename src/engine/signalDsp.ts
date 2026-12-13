@@ -68,6 +68,7 @@ export class SignalDsp {
   public prevSd = new Uint8ClampedArray(0);
   public hasPrevSd = false;
   private lastGE = 0;
+  private agcState = 128;
   private seed = 1;
 
   // Pre-allocated scanline buffers (resized only when dw/dh change)
@@ -92,6 +93,30 @@ export class SignalDsp {
 
   private liqBuf = new Float32Array(0);
   private sbLxPool: Float32Array[] = [];
+  private bwLuma = new Float32Array(0);
+  private bwHi = new Float32Array(0);
+  private bwLagBuf = new Float32Array(0);
+  private bwChroma = new Float32Array(0);
+  private bwBloom = new Float32Array(0);
+  private bwRowTmp = new Float32Array(0);
+  private bwGrainRow = new Float32Array(0);
+  private bwCoarse = new Float32Array(0);
+  private bwCoarseW = 0;
+  private bwCoarseH = 0;
+  private hasBwLag = false;
+  public bwHvSagVal = 0;
+  private hvSagState = 0;
+  private readonly scratches = Array.from({ length: 10 }, () => ({
+    active: false,
+    x: 0.5,
+    vx: 0,
+    life: 0,
+    dark: true,
+    alpha: 0.3,
+    w: 1,
+    phase: 0,
+    chatter: false,
+  }));
 
   private readonly RKN = 8;
   private readonly RK = new Float32Array(9);
@@ -136,6 +161,19 @@ export class SignalDsp {
 
     this.liqBuf = new Float32Array(h);
     this.sbLxPool = [];
+    this.bwLuma = new Float32Array(w * h);
+    this.bwHi = new Float32Array(w * h);
+    this.bwLagBuf = new Float32Array(w * h);
+    this.bwChroma = new Float32Array(w * h);
+    this.bwBloom = new Float32Array(Math.max(w, h));
+    this.bwRowTmp = new Float32Array(w);
+    this.bwGrainRow = new Float32Array(w);
+    this.bwCoarseW = Math.max(8, (w >> 1) + 2);
+    this.bwCoarseH = Math.max(8, (h >> 1) + 2);
+    this.bwCoarse = new Float32Array(this.bwCoarseW * this.bwCoarseH);
+    this.hasBwLag = false;
+    this.bwHvSagVal = 0;
+    this.hvSagState = 0;
   }
 
   public setSeed(sd0: number) {
@@ -236,6 +274,20 @@ export class SignalDsp {
     const hd = (this.rnd() - 0.5) * 360;
     const ilace = Math.round(A.interlace) || 0;
     const fOdd = frameIdx & 1;
+
+    // Vertical mechanical transport micro-jitter (capstan / pinch-roller instability)
+    let vJitOff = 0;
+    if (glitchOn && (A.jitV || 0) > 0) {
+      const jv = A.jitV;
+      if (this.rnd() < 0.45 + jv * 0.45) {
+        vJitOff = Math.round((this.rnd() - 0.5) * jv * Math.max(2, H * 0.04));
+      }
+    }
+
+    // VHS AGC exposure pumping (reacts smoothly to previous frame luma)
+    const agcAmt = ntscOn ? (A.agcPump || 0) : 0;
+    const agcGain = agcAmt > 0 ? Math.max(0.74, Math.min(1.38, 1 + ((118 - this.agcState) / 145) * agcAmt)) : 1;
+    let frameYAccum = 0;
 
     let ovY0 = 0;
     let ovH = 0;
@@ -396,7 +448,9 @@ export class SignalDsp {
     const hasTB = tb.length > 0;
 
     for (let y = 0; y < H; y++) {
-      let sy = y;
+      let sy = y + vJitOff;
+      if (sy < 0) sy = 0;
+      else if (sy >= H) sy = H - 1;
       let bar = false;
       let vedge = false;
       let rowBlack = false;
@@ -644,6 +698,22 @@ export class SignalDsp {
           pComp.set(cSig.subarray(0, W));
         }
 
+        // NTSC Cross-Color Rainbow (high-frequency luma transitions bleeding into chroma subcarrier)
+        const ccAmt = A.crossColor || 0;
+        if (ccAmt > 0 && W > 3) {
+          const psC = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
+          const ccGain = ccAmt * 0.85 * gMul;
+          for (let x = 2; x < W - 1; x++) {
+            const hf = Y[x] - 0.5 * (Y[x - 2] + Y[x + 1]);
+            if (Math.abs(hf) > 10) {
+              const k = x % 3;
+              const leak = hf * ccGain * psC;
+              I[x] += leak * cos3[k];
+              Q[x] += leak * sin3[k];
+            }
+          }
+        }
+
         if (sm > 0) {
           const a = 1 - sm;
           for (let x = 1; x < W; x++) Y[x] = Y[x - 1] + (Y[x] - Y[x - 1]) * a;
@@ -730,6 +800,28 @@ export class SignalDsp {
           }
         }
 
+        // VHS 4:1:1 chroma stepping (horizontal chroma quantization)
+        const csb = A.chromaSub || 0;
+        if (csb > 0) {
+          const stepW = Math.max(2, Math.round((2 + csb * 5) * sx));
+          for (let x = 0; x < W; x += stepW) {
+            const end = Math.min(W, x + stepW);
+            let sI = 0;
+            let sQ = 0;
+            for (let k = x; k < end; k++) {
+              sI += tI[k];
+              sQ += tQ[k];
+            }
+            const inv = 1 / (end - x);
+            const avgI = sI * inv;
+            const avgQ = sQ * inv;
+            for (let k = x; k < end; k++) {
+              tI[k] = tI[k] + (avgI - tI[k]) * csb;
+              tQ[k] = tQ[k] + (avgQ - tQ[k]) * csb;
+            }
+          }
+        }
+
         const ang = ((A.cph + (this.rnd() - 0.5) * A.cphn * (1 + gen * 0.5) * 40) * Math.PI) / 180;
         const ca = Math.cos(ang);
         const sa = Math.sin(ang);
@@ -764,6 +856,39 @@ export class SignalDsp {
             Y[x] += v1 * ln;
             I[x] += v2 * cn;
             Q[x] += v3 * cn;
+          }
+        }
+
+        // Colored magnetic oxide tape scratches & dropouts
+        const ox = A.oxideDrop || 0;
+        if (ox > 0 && this.rnd() < ox * 0.14 * gMul) {
+          const x0 = (this.rnd() * W) | 0;
+          const len = 6 + ((this.rnd() * 34 * sx) | 0);
+          const end = Math.min(W, x0 + len);
+          const brightSpike = this.rnd() < 0.6;
+          const tintI = (this.rnd() - 0.5) * 140 * ox;
+          const tintQ = (this.rnd() - 0.5) * 140 * ox;
+          for (let x = x0; x < end; x++) {
+            const env = 1 - (x - x0) / len;
+            Y[x] = brightSpike ? Math.min(255, Y[x] + 165 * env) : Y[x] * (1 - 0.85 * env);
+            I[x] += tintI * env;
+            Q[x] += tintQ * env;
+          }
+        }
+
+        // Accumulate luma sample for AGC exposure pump & apply current AGC gain
+        if (agcAmt > 0) {
+          let rowSum = 0;
+          const step = Math.max(1, W >> 4);
+          let cnt = 0;
+          for (let x = 0; x < W; x += step) {
+            rowSum += Y[x];
+            cnt++;
+          }
+          frameYAccum += rowSum / Math.max(1, cnt);
+          if (agcGain !== 1) {
+            const rowAgc = agcGain + Math.sin((y / H) * 3.14 + t * 2) * 0.02 * agcAmt;
+            for (let x = 0; x < W; x++) Y[x] *= rowAgc;
           }
         }
 
@@ -984,7 +1109,522 @@ export class SignalDsp {
       prevSd.set(sd);
       this.hasPrevSd = true;
     }
+    if (agcAmt > 0) {
+      const avgY = frameYAccum / Math.max(1, H);
+      this.agcState = this.agcState * 0.82 + avgY * 0.18;
+    }
     this.lastGE = ge / H;
+
+    if ((A.bwOn || 0) > 0.5) {
+      this.applyVintageBw(sd, ntscOn || glitchOn || eventsRefHasActive(evs, t), t, frameIdx, A);
+    } else {
+      this.bwHvSagVal = 0;
+    }
+
     return buf;
   }
+
+  private applyVintageBw(
+    sd: Uint8ClampedArray,
+    hadPriorPass: boolean,
+    t: number,
+    frameIdx: number,
+    A: ParamMap
+  ) {
+    const W = this.dw;
+    const H = this.dh;
+    const src = hadPriorPass ? this.buf : sd;
+    const buf = this.buf;
+    const bwLuma = this.bwLuma;
+    const bwHi = this.bwHi;
+    const bwLag = this.bwLagBuf;
+    const bwChroma = this.bwChroma;
+    const bwBloom = this.bwBloom;
+    const bwRowTmp = this.bwRowTmp;
+    const bwGrainRow = this.bwGrainRow;
+    const scaleX = W / 320;
+
+    const era = Math.round(A.bwEra ?? 1); // 0=40s Iconoscope/Ortho, 1=50s Image Orthicon, 2=60s Vidicon
+    const tint = Math.round(A.bwTint ?? 1); // 0=Silver Neutral, 1=P4 (#DCE6F2), 2=Warm Archive, 3=Sepia
+    const grainAmt = A.bwGrain ?? 0.52;
+    const coarseAmt = A.bwCoarseGrain ?? 0.45;
+    const bigSpotsAmt = A.bwBigSpots ?? 0.22;
+    const scratchAmt = A.bwScratch ?? 0.28;
+    const orthoAmt = A.bwOrtho ?? 0.48;
+    const vidLagAmt = A.bwVidiconLag ?? 0.3;
+    const shadingAmt = A.bwShading ?? 0.25;
+    const halationAmt = A.bwHalation ?? 0.38;
+    const ifBwAmt = A.bwIfBw ?? 0.38;
+    const ringAmt = A.bwRing ?? 0.3;
+    const ghostAmt = A.bwGhost ?? 0.14;
+    const impulseAmt = A.bwImpulse ?? 0.28;
+    const crawlAmt = A.bwMonoCrawl ?? 0.2;
+    const rfBeatAmt = A.bwRfBeat ?? 0.15;
+    const humBarAmt = A.bwHumBar ?? 0.22;
+    const hvSagAmt = A.bwHvSag ?? 0.35;
+    const flickerAmt = A.bwFlicker ?? 0.2;
+    const weaveAmt = A.bwWeave ?? 0.22;
+    const contrast = A.bwContrast ?? 1.15;
+    const fade = A.bwFade ?? 0.08;
+    const vigAmt = A.bwVig ?? 0.35;
+
+    // 1. Sync oscillator drift, gate weave & 60Hz S-deflection
+    const wx =
+      weaveAmt > 0
+        ? Math.sin(t * 5.7) * weaveAmt * 1.3 + (this.rnd() - 0.5) * weaveAmt * 1.4
+        : 0;
+    const wy =
+      weaveAmt > 0
+        ? Math.round(Math.cos(t * 4.3) * weaveAmt * 1.0 + (this.rnd() - 0.5) * weaveAmt * 1.1)
+        : 0;
+    const flicker =
+      flickerAmt > 0
+        ? 1 + flickerAmt * (Math.sin(t * 41.0) * 0.045 + Math.sin(t * 17.3) * 0.03 + (this.rnd() - 0.5) * 0.075)
+        : 1;
+
+    // Spectral sensitivity: 1940s Iconoscope (orthochromatic, blue-green sensitive) vs Rec.601 / NTSC 1953
+    const wR = era === 0 ? 0.15 : 0.299;
+    const wG = era === 0 ? 0.58 : 0.587;
+    const wB = era === 0 ? 0.27 : 0.114;
+
+    const invHalfW = 2 / W;
+    const invHalfH = 2 / H;
+    const total = W * H;
+
+    // Stage A: Luma conversion + H-sync phase wobble + 60Hz S-bend + Iconoscope shading + Vidicon lag
+    const lagDecay = 0.35 + vidLagAmt * 0.54;
+    const lagMix = vidLagAmt * 0.65;
+    const needCrawl = crawlAmt > 0.01;
+    const sBendAmp = humBarAmt * 2.2 * scaleX;
+    const sBendPhase = t * 1.15;
+    const hSyncAmp = weaveAmt * 1.4 * scaleX;
+
+    for (let y = 0; y < H; y++) {
+      let sy = y + wy;
+      if (sy < 0) sy = 0;
+      else if (sy >= H) sy = H - 1;
+      const rowOff = sy * W * 4;
+      const outRow = y * W;
+      const ny = (y + 0.5) * invHalfH - 1;
+
+      // Relaxation oscillator horizontal phase jitter + 60Hz AC S-deflection
+      const rowS = sBendAmp > 0 ? Math.sin((y / H) * 6.2832 + sBendPhase) * sBendAmp : 0;
+      const rowJit = hSyncAmp > 0 ? (this.rnd() - 0.5) * hSyncAmp : 0;
+      const rowDx = Math.round(wx + rowS + rowJit);
+
+      for (let x = 0; x < W; x++) {
+        let sx = x + rowDx;
+        if (sx < 0) sx = 0;
+        else if (sx >= W) sx = W - 1;
+        const p = rowOff + sx * 4;
+        const r = src[p];
+        const g = src[p + 1];
+        const b = src[p + 2];
+        let lum = wR * r + wG * g + wB * b;
+
+        if (needCrawl) {
+          // 3.58MHz color subcarrier amplitude in original signal
+          const ci = 0.596 * r - 0.274 * g - 0.322 * b;
+          const cq = 0.211 * r - 0.523 * g + 0.312 * b;
+          bwChroma[outRow + x] = Math.abs(ci) + Math.abs(cq);
+        }
+
+        // Iconoscope asymmetric mica-plate shading (darkens one diagonal/edges unevenly)
+        if (shadingAmt > 0.01) {
+          const nx = (x + 0.5) * invHalfW - 1;
+          const asym = (nx * 0.28 - ny * 0.34 - 0.25 * (nx * nx + ny * ny)) * shadingAmt;
+          lum *= Math.max(0.45, Math.min(1.25, 1.0 + asym));
+        }
+
+        bwLuma[outRow + x] = lum;
+      }
+    }
+
+    // Vidicon comet-tailing / temporal photoconductor persistence on highlights
+    if (vidLagAmt > 0.01) {
+      if (!this.hasBwLag) {
+        bwLag.set(bwLuma);
+        this.hasBwLag = true;
+      } else {
+        for (let i = 0; i < total; i++) {
+          const v = bwLuma[i];
+          let lg = bwLag[i] * lagDecay;
+          if (v > 145 && v > lg) lg = v;
+          bwLag[i] = lg;
+          if (lg > v && lg > 110) {
+            bwLuma[i] = v + (lg - v) * lagMix;
+          }
+        }
+      }
+    } else {
+      this.hasBwLag = false;
+    }
+
+    // Stage B: Image Orthicon Dark Halo (IO target secondary electron redistribution) & 2D Tube Halation
+    if (orthoAmt > 0.01 || halationAmt > 0.01) {
+      for (let i = 0; i < total; i++) {
+        const v = bwLuma[i];
+        bwHi[i] = v > 195 ? (v - 195) * 2.2 : 0;
+      }
+      // Fast separable 2D IIR blur of bright highlights
+      for (let y = 0; y < H; y++) {
+        const row = y * W;
+        let acc = 0;
+        for (let x = 0; x < W; x++) {
+          acc = acc * 0.78 + bwHi[row + x] * 0.22;
+          bwBloom[x] = acc;
+        }
+        acc = 0;
+        for (let x = W - 1; x >= 0; x--) {
+          acc = acc * 0.78 + bwHi[row + x] * 0.22;
+          bwHi[row + x] = (bwBloom[x] + acc) * 0.5;
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        let acc = 0;
+        for (let y = 0; y < H; y++) {
+          const idx = y * W + x;
+          acc = acc * 0.74 + bwHi[idx] * 0.26;
+          bwBloom[y] = acc;
+        }
+        acc = 0;
+        for (let y = H - 1; y >= 0; y--) {
+          const idx = y * W + x;
+          acc = acc * 0.74 + bwHi[idx] * 0.26;
+          bwHi[idx] = (bwBloom[y] + acc) * 0.5;
+        }
+      }
+
+      const oMix = orthoAmt * 1.15;
+      const hMix = halationAmt * 0.68;
+      for (let i = 0; i < total; i++) {
+        const v = bwLuma[i];
+        const glow = bwHi[i];
+        let nv = v + glow * hMix;
+        // IO dark border around bright objects (subtract blurred high-intensity field outside highlight core)
+        if (oMix > 0.01 && glow > 2.5 && v < 208) {
+          const darkMask = Math.max(0.15, 1 - Math.max(0, v - 95) / 115);
+          nv -= glow * oMix * darkMask;
+        }
+        bwLuma[i] = nv < 0 ? 0 : nv > 255 ? 255 : nv;
+      }
+    }
+
+    // Stage C: RF & IF Channel (2.8MHz Low-Pass, Peaking Overshoot/Ringing, Multipath Ghost, 3.58MHz Dot Crawl, 60Hz Hum Bar, Beat, Negative-AM Impulse)
+    const ifAlpha = ifBwAmt > 0.01 ? 1 - Math.min(0.72, ifBwAmt * 0.68) : 1;
+    const peakGain = ringAmt * 1.15;
+    const ghostDelay = Math.max(2, Math.round(11 * scaleX));
+    const ghostScale = ghostAmt * 0.48;
+    const fOdd = frameIdx & 1;
+
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      bwRowTmp.set(bwLuma.subarray(row, row + W));
+
+      // 1) IF 2.8MHz horizontal low-pass (bidirectional so zero spatial phase shift)
+      if (ifAlpha < 0.999) {
+        let lp = bwRowTmp[0];
+        for (let x = 1; x < W; x++) {
+          lp += (bwRowTmp[x] - lp) * ifAlpha;
+          bwRowTmp[x] = lp;
+        }
+        lp = bwRowTmp[W - 1];
+        for (let x = W - 2; x >= 0; x--) {
+          lp += (bwRowTmp[x] - lp) * ifAlpha;
+          bwRowTmp[x] = lp;
+        }
+      }
+
+      // 2) Video amplifier peaking-coil overshoot & damped ringing to the right
+      if (peakGain > 0.01 && W > 3) {
+        let ringCarry = 0;
+        let prev = bwRowTmp[0];
+        for (let x = 1; x < W - 1; x++) {
+          const cur = bwRowTmp[x];
+          const edge = cur - prev;
+          prev = cur;
+          ringCarry = ringCarry * -0.42 + edge * peakGain * 0.55;
+          bwLuma[row + x] = cur + ringCarry + edge * peakGain * 0.25;
+        }
+      } else {
+        bwLuma.set(bwRowTmp, row);
+      }
+
+      // 3) Multipath RF Ghosting (+ bright reflection / - negative inverted ghost)
+      if (Math.abs(ghostScale) > 0.01 && ghostDelay < W) {
+        for (let x = ghostDelay; x < W; x++) {
+          bwLuma[row + x] += ghostScale * bwRowTmp[x - ghostDelay];
+        }
+      }
+
+      // 4) 3.58MHz color subcarrier dot crawl on pre-color B&W sets
+      if (needCrawl) {
+        const phaseShift = ((y & 1) ^ fOdd) * 1.5;
+        const crawlGain = crawlAmt * 0.36;
+        for (let x = 0; x < W; x++) {
+          const cm = bwChroma[row + x];
+          if (cm > 16) {
+            const pat = ((x + phaseShift) % 3) - 1; // -1, 0, +1 moving grid
+            bwLuma[row + x] += pat * cm * crawlGain;
+          }
+        }
+      }
+
+      // 5) 60Hz / 120Hz Power Supply Hum Bars (slow drifting bright/dark horizontal waves)
+      if (humBarAmt > 0.01) {
+        const humWave = Math.sin((y / H) * 6.2832 * 1.0 - t * 0.85) * 0.7 + Math.sin((y / H) * 12.5664 - t * 1.7) * 0.3;
+        const humMul = 1 + humBarAmt * 0.16 * humWave;
+        for (let x = 0; x < W; x++) bwLuma[row + x] *= humMul;
+      }
+
+      // 6) Co-channel Herringbone & 4.5MHz Sound-in-Picture FM buzz
+      if (rfBeatAmt > 0.01) {
+        const beatAmp = rfBeatAmt * 16;
+        const ph = y * 0.72 + t * 5.2;
+        const buzz = Math.sin(y * 2.15 + t * 44) * rfBeatAmt * 7;
+        for (let x = 0; x < W; x++) {
+          bwLuma[row + x] += Math.sin(x * 0.44 + ph) * beatAmp + buzz;
+        }
+      }
+
+      // 7) Negative AM Modulation Impulse Noise (black ignition streaks + white overshoot tail!)
+      if (impulseAmt > 0.01 && this.rnd() < impulseAmt * 0.24) {
+        const spikes = 1 + ((this.rnd() * 2) | 0);
+        for (let sp = 0; sp < spikes; sp++) {
+          const x0 = (this.rnd() * (W - 6)) | 0;
+          const len = 2 + ((this.rnd() * 11 * scaleX) | 0);
+          const end = Math.min(W - 3, x0 + len);
+          const depth = 0.65 + this.rnd() * 0.35;
+          for (let x = x0; x < end; x++) {
+            const env = 1 - (x - x0) / Math.max(1, len);
+            bwLuma[row + x] *= 1 - depth * (0.5 + 0.5 * env);
+          }
+          // Subtle white post-impulse ringing tail right after black RF spike
+          const tailEnd = Math.min(W, end + 3);
+          for (let x = end; x < tailEnd; x++) {
+            bwLuma[row + x] = Math.min(255, bwLuma[row + x] + 75 * (1 - (x - end) / 3) * impulseAmt);
+          }
+        }
+      }
+    }
+
+    // Stage D: Dense Silver / RF Grain ("granito" — dominant authentic texture) + Contrast, 7.5 IRE Setup & Vignette
+    const cW = this.bwCoarseW;
+    const cH = this.bwCoarseH;
+    const bwCoarse = this.bwCoarse;
+    if (coarseAmt > 0.01) {
+      const cLen = cW * cH;
+      for (let i = 0; i < cLen; i++) {
+        const r = this.rnd() + this.rnd() + this.rnd() - 1.5;
+        bwCoarse[i] = r * 0.92;
+      }
+      for (let cy = 0; cy < cH; cy++) {
+        const ro = cy * cW;
+        let prev = 0;
+        for (let cx = 0; cx < cW; cx++) {
+          const v = bwCoarse[ro + cx] * 0.72 + prev * 0.28;
+          bwCoarse[ro + cx] = v;
+          prev = v;
+        }
+      }
+    }
+
+    bwGrainRow.fill(0);
+    const floor = fade * 108;
+    const scale = 1 - fade * 0.42;
+    const softClip = era === 1 ? 0.26 : 0.16;
+    const gAmp = grainAmt * 50;
+    const cgAmp = coarseAmt * 56;
+    let avgSum = 0;
+
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      const ny = (y + 0.5) * invHalfH - 1;
+      const ny2 = ny * ny;
+      const cyF = (y * 0.5) % (cH - 1.001);
+      const cy0 = cyF | 0;
+      const cfy = cyF - cy0;
+      let prevG = 0;
+
+      for (let x = 0; x < W; x++) {
+        let v = (bwLuma[row + x] - 128) * contrast + 128;
+        v *= flicker;
+        if (v > 205) {
+          const ex = v - 205;
+          v = 205 + ex / (1 + ex * softClip * 0.025);
+        }
+        if (v < 0) v = 0;
+        v = floor + v * scale;
+
+        if (vigAmt > 0) {
+          const nx = (x + 0.5) * invHalfW - 1;
+          v *= Math.max(0.22, 1 - vigAmt * 0.42 * (nx * nx + ny2));
+        }
+
+        avgSum += v;
+        const norm = v * 0.00392157;
+        const midW = Math.max(0.26, 1.0 - (norm - 0.46) * (norm - 0.46) * 1.7);
+
+        // Coarse heavy grain clumps ("granito grueso")
+        if (cgAmp > 0) {
+          const cxF = (x * 0.5) % (cW - 1.001);
+          const cx0 = cxF | 0;
+          const cfx = cxF - cx0;
+          const c00 = bwCoarse[cy0 * cW + cx0];
+          const c10 = bwCoarse[cy0 * cW + cx0 + 1];
+          const c01 = bwCoarse[(cy0 + 1) * cW + cx0];
+          const c11 = bwCoarse[(cy0 + 1) * cW + cx0 + 1];
+          const coarse = (c00 * (1 - cfx) + c10 * cfx) * (1 - cfy) + (c01 * (1 - cfx) + c11 * cfx) * cfy;
+          v += coarse * cgAmp * midW;
+        }
+
+        // Fine 2D correlated silver/RF grain ("granito")
+        if (gAmp > 0) {
+          const raw = (this.rnd() + this.rnd() - 1) * 1.28;
+          const clump = raw * 0.58 + prevG * 0.24 + bwGrainRow[x] * 0.18;
+          prevG = clump;
+          bwGrainRow[x] = clump;
+          v += clump * gAmp * midW;
+        }
+
+        bwLuma[row + x] = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+    }
+
+    // Track average luma for CRT HV Regulation Sag (anode voltage drop under high beam current)
+    const frameNorm = Math.min(1, Math.max(0, avgSum / Math.max(1, total * 255)));
+    this.hvSagState = this.hvSagState * 0.72 + frameNorm * 0.28;
+    this.bwHvSagVal = this.hvSagState * hvSagAmt * 0.075;
+
+    // Stage E: Vertical film scratches (subtle kinescope/print wear)
+    if (scratchAmt > 0.02) {
+      const maxActive = Math.max(1, Math.min(10, Math.round(scratchAmt * 6)));
+      for (let sIdx = 0; sIdx < maxActive; sIdx++) {
+        const sc = this.scratches[sIdx];
+        if (!sc.active || sc.life <= 0) {
+          if (this.rnd() < 0.055 * scratchAmt + 0.015) {
+            sc.active = true;
+            sc.x = 0.04 + this.rnd() * 0.92;
+            sc.vx = (this.rnd() - 0.5) * 0.0032;
+            sc.life = 12 + ((this.rnd() * 70) | 0);
+            sc.dark = this.rnd() < 0.7;
+            sc.alpha = (0.14 + this.rnd() * 0.36) * scratchAmt;
+            sc.w = this.rnd() < 0.22 ? 2 : 1;
+            sc.phase = this.rnd() * 6.28;
+            sc.chatter = this.rnd() < 0.28;
+          }
+          continue;
+        }
+        sc.x += sc.vx + (this.rnd() - 0.5) * 0.0012;
+        sc.life--;
+        if (sc.x < 0.01 || sc.x > 0.99) {
+          sc.active = false;
+          continue;
+        }
+        const baseX = Math.round(sc.x * (W - 1));
+        const target = sc.dark ? 14 : 244;
+        const fullHeight = this.rnd() < 0.65;
+        const yStart = fullHeight ? 0 : (this.rnd() * H * 0.5) | 0;
+        const yEnd = fullHeight ? H : Math.min(H, yStart + ((H * (0.2 + this.rnd() * 0.55)) | 0));
+        for (let y = yStart; y < yEnd; y++) {
+          if (sc.chatter && ((y >> 2) & 1) === 1 && this.rnd() < 0.65) continue;
+          if (this.rnd() < 0.07) continue;
+          const jx = baseX + Math.round(Math.sin(y * 0.035 + sc.phase) * 0.8);
+          if (jx < 0 || jx >= W) continue;
+          const idx = y * W + jx;
+          bwLuma[idx] = bwLuma[idx] * (1 - sc.alpha) + target * sc.alpha;
+          if (sc.w > 1 && jx + 1 < W) {
+            const a2 = sc.alpha * 0.45;
+            bwLuma[idx + 1] = bwLuma[idx + 1] * (1 - a2) + target * a2;
+          }
+        }
+      }
+    }
+
+    // Stage F: Rare, Truly Irregular Asymmetric Film Stains ("manchas raras, nada de círculos perfectos")
+    if (bigSpotsAmt > 0.04) {
+      // Sparse probability: mostly 0–2 irregular smudges per frame, occasional giant ragged blotch
+      const triggerChance = 0.28 * bigSpotsAmt + (bigSpotsAmt > 0.7 ? 0.25 : 0);
+      if (this.rnd() < triggerChance) {
+        const stainCount = 1 + ((this.rnd() * (1 + bigSpotsAmt * 2.5)) | 0);
+        for (let s = 0; s < stainCount; s++) {
+          const isGiant = this.rnd() < 0.28 * bigSpotsAmt;
+          const isDark = this.rnd() < 0.68;
+          const rad = (isGiant ? 3.5 + this.rnd() * 6.5 : 1.4 + this.rnd() * 2.4) * Math.max(0.8, scaleX);
+          const cx = 6 + this.rnd() * (W - 12);
+          const cy = 6 + this.rnd() * (H - 12);
+          const ax = rad * (0.55 + this.rnd() * 1.1);
+          const ay = rad * (0.45 + this.rnd() * 1.0);
+          const skew = (this.rnd() - 0.5) * 0.9;
+          const coreVal = isDark ? 12 + this.rnd() * 28 : 220 + this.rnd() * 30;
+          const baseAlpha = (0.35 + this.rnd() * 0.48) * Math.min(1, 0.35 + bigSpotsAmt * 0.75);
+
+          const x0 = Math.max(0, Math.floor(cx - ax * 1.6));
+          const x1 = Math.min(W - 1, Math.ceil(cx + ax * 1.6));
+          const y0 = Math.max(0, Math.floor(cy - ay * 1.6));
+          const y1 = Math.min(H - 1, Math.ceil(cy + ay * 1.6));
+          const invAx = 1 / Math.max(0.6, ax);
+          const invAy = 1 / Math.max(0.6, ay);
+          const phaseSeed = (frameIdx * 73 + s * 139) | 0;
+
+          for (let py = y0; py <= y1; py++) {
+            const dy = (py - cy) * invAy;
+            const row = py * W;
+            for (let px = x0; px <= x1; px++) {
+              const dx = ((px - cx) + (py - cy) * skew) * invAx;
+              // Irregular fractal-like integer hash warps the boundary so it NEVER looks circular
+              let h = Math.imul((px + phaseSeed) ^ (py * 374761393), 668265263);
+              h = Math.imul(h ^ (h >>> 13), 1274126177);
+              const n = ((h ^ (h >>> 16)) & 255) / 255;
+              const warped = Math.abs(dx) * 0.68 + Math.abs(dy) * 0.68 + (dx * dx + dy * dy) * 0.35 + (n - 0.45) * 0.72;
+              if (warped < 1.05) {
+                const soft = warped < 0.45 ? 1 : (1.05 - warped) / 0.6;
+                const w = baseAlpha * soft * (0.65 + 0.35 * n);
+                const idx = row + px;
+                bwLuma[idx] = bwLuma[idx] * (1 - w) + coreVal * w;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Stage G: Output Phosphor / Film Stock Tone (#DCE6F2 for authentic P4 CRT phosphor)
+    let tR = 1.0;
+    let tG = 1.0;
+    let tB = 1.0;
+    if (tint === 1) {
+      // P4 Monochrome CRT Phosphor (#DCE6F2 = 220/255, 230/255, 242/255 -> 0.909, 0.950, 1.000)
+      tR = 0.909;
+      tG = 0.95;
+      tB = 1.0;
+    } else if (tint === 2) {
+      // Warm Archive
+      tR = 1.05;
+      tG = 1.01;
+      tB = 0.91;
+    } else if (tint === 3) {
+      // Sepia Print
+      tR = 1.1;
+      tG = 0.98;
+      tB = 0.81;
+    }
+
+    for (let p = 0; p < total; p++) {
+      const v = bwLuma[p];
+      const o = p * 4;
+      buf[o] = v * tR;
+      buf[o + 1] = v * tG;
+      buf[o + 2] = v * tB;
+      buf[o + 3] = 255;
+    }
+  }
+}
+
+function eventsRefHasActive(evs: TimelineEvent[], t: number): boolean {
+  for (let i = 0; i < evs.length; i++) {
+    const e = evs[i];
+    if (t >= e.start && (e.len <= 0 || t < e.start + e.len)) return true;
+  }
+  return false;
 }

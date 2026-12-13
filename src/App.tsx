@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CRTS,
+  CUSTOM_TEXT_COLORS,
+  CUSTOM_TEXT_FONTS,
   DLEN,
   EC,
   EV,
@@ -20,7 +22,15 @@ import {
 import { WebGLCrtRenderer } from './engine/webglCrt';
 import { SignalDsp } from './engine/signalDsp';
 import { AudioEngine, computeAudioFx } from './engine/audioEngine';
-import { copyBuf, muxMP4, muxWebM, pickCodec, type EncodedChunk } from './engine/muxer';
+import {
+  copyBuf,
+  muxMP4,
+  muxWebM,
+  pickCodec,
+  type EncodedChunk,
+  type ExportFormatId,
+} from './engine/muxer';
+import { pickSaveDestination, saveToDestination, type SaveDestination } from './engine/fileSave';
 import { RustWasmAccelerator } from './engine/wasmBridge';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -43,6 +53,7 @@ export default function App() {
   const eventsRef = useRef<TimelineEvent[]>([]);
   const nextIdRef = useRef<number>(1);
   const tlRef = useRef({ t: 0, dur: 10, play: true, loop: true, step: false });
+  const customTextRef = useRef('REC // CH-03');
 
   const modeRef = useRef<SourceMode>('demo');
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -55,9 +66,13 @@ export default function App() {
   const xbusyRef = useRef(false);
   const xstopRef = useRef(false);
 
-  // Offscreen direct-downscale canvas (avoids 1080p intermediate canvas allocation!)
+  // Offscreen canvases (kept at DW x DH for minimal RAM on 4GB systems)
   const dsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dsCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const postCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const postCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const postImgRef = useRef<ImageData | null>(null);
+
   const glCrtRef = useRef<WebGLCrtRenderer | null>(null);
   const dspRef = useRef<SignalDsp>(new SignalDsp());
   const audioRef = useRef<AudioEngine>(new AudioEngine());
@@ -69,12 +84,13 @@ export default function App() {
   const keyBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const objectUrlRef = useRef<string | null>(null);
 
-  // React state only for structural UI updates (events list, modal, export status, toggles)
+  // Structural UI state
   const [, setUiRevision] = useState(0);
   const [eventsList, setEventsList] = useState<TimelineEvent[]>([]);
   const [markersVersion, setMarkersVersion] = useState(0);
   const [dragOver, setDragOver] = useState(false);
   const [animOn, setAnimOn] = useState(true);
+  const [bwOnUi, setBwOnUi] = useState(false);
   const [bypassOn, setBypassOn] = useState(false);
   const [stepOn, setStepOn] = useState(false);
   const [loopOn, setLoopOn] = useState(true);
@@ -83,13 +99,17 @@ export default function App() {
   const [lenInput, setLenInput] = useState(10);
   const [preVal, setPreVal] = useState('');
   const [crtVal, setCrtVal] = useState('');
+  const [customText, setCustomText] = useState('REC // CH-03');
+
   const [xq, setXq] = useState(1);
   const [xfps, setXfps] = useState(30);
+  const [xfmt, setXfmt] = useState<ExportFormatId>('auto');
+  const [xqual, setXqual] = useState(1);
 
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [statusText, setStatusText] = useState(
-    'Export renders faster than playback, then offers the finished file to save. You can also drop files onto the preview.'
+    'GPU-accelerated CRT + hardware VideoEncoder export. Asks where to save before/on export.'
   );
   const [exportResult, setExportResult] = useState<{ blob: Blob; ext: string } | null>(null);
   const [modalContent, setModalContent] = useState<
@@ -178,6 +198,7 @@ export default function App() {
     }
     if (scrubRef.current) scrubRef.current.value = String(tl.t);
     if (timeTextRef.current) timeTextRef.current.textContent = tl.t.toFixed(2) + 's';
+    glCrtRef.current?.resetPersistence();
     dirtyRef.current = 1;
     updateKeyBtnClasses();
   };
@@ -195,6 +216,7 @@ export default function App() {
         if (out) out.textContent = String(patch[k]);
       }
     }
+    if (patch.bwOn !== undefined) setBwOnUi(!!patch.bwOn);
     fitPreview();
     dirtyRef.current = 1;
   };
@@ -204,6 +226,7 @@ export default function App() {
     tlRef.current.dur = dur;
     tlRef.current.t = 0;
     dspRef.current.hasPrevSd = false;
+    glCrtRef.current?.resetPersistence();
     if (scrubRef.current) {
       scrubRef.current.max = String(dur);
       scrubRef.current.value = '0';
@@ -212,14 +235,14 @@ export default function App() {
     dirtyRef.current = 1;
   };
 
-  /* ---- Source capture directly at DW x DH (zero 1080p intermediate canvas!) ---- */
+  /* ---- Source capture directly at even DW x DH (guarantees zero-copy VideoFrame!) ---- */
   const setupSize = (A?: ParamMap) => {
     const { w: W, h: H } = srcDimRef.current;
     const cr = A ? Math.round(A.crop) : paramsRef.current.crop;
     const dh = A ? A.dh : paramsRef.current.dh;
     const ar = [W / H, 4 / 3, 1, 16 / 9, 3 / 4][cr] || W / H;
-    const h = Math.max(16, dh | 0);
-    const w = Math.max(16, Math.round(h * ar));
+    const h = Math.max(16, (dh | 0) & ~1);
+    const w = Math.max(16, Math.round(h * ar) & ~1);
     let cw = W;
     let ch = W / ar;
     if (ch > H) {
@@ -306,6 +329,57 @@ export default function App() {
     ctx.textAlign = 'left';
   };
 
+  const drawCustomText = (
+    ctx: CanvasRenderingContext2D,
+    t: number,
+    A: ParamMap,
+    DW: number,
+    DH: number
+  ) => {
+    const raw = customTextRef.current;
+    if (!raw.trim()) return;
+    const blink = A.txtBlink || 0;
+    if (blink > 0 && ((t * (1 + blink * 4)) % 1) > 0.56) return;
+
+    const lines = raw.split('\n');
+    const px = Math.max(8, Math.round((A.txtSize || 16) * (DH / 240)));
+    const fontTmpl = CUSTOM_TEXT_FONTS[Math.round(A.txtFont) || 0] || CUSTOM_TEXT_FONTS[0];
+    const col = CUSTOM_TEXT_COLORS[Math.round(A.txtCol) || 0] || CUSTOM_TEXT_COLORS[0];
+    const style = Math.round(A.txtShadow) || 0;
+
+    ctx.save();
+    ctx.font = fontTmpl.replace('{S}', String(px));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const cx = (DW * (A.txtX ?? 50)) / 100;
+    const lineH = px * 1.24;
+    const cy0 = (DH * (A.txtY ?? 86)) / 100 - ((lines.length - 1) * lineH) * 0.5;
+
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      const y = cy0 + li * lineH;
+      if (style === 2) {
+        const m = ctx.measureText(line);
+        const padX = Math.max(4, px * 0.35);
+        const padY = Math.max(2, px * 0.18);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+        ctx.fillRect(cx - m.width * 0.5 - padX, y - px * 0.55 - padY, m.width + padX * 2, px + padY * 2);
+      } else if (style === 0) {
+        ctx.lineWidth = Math.max(2, px * 0.18);
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = '#000';
+        ctx.strokeText(line, cx, y);
+      } else if (style === 1) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.fillText(line, cx + Math.max(1, px * 0.1), y + Math.max(1, px * 0.1));
+      }
+      ctx.fillStyle = col;
+      ctx.fillText(line, cx, y);
+    }
+    ctx.restore();
+  };
+
   const produce = (t: number, A: ParamMap, S: number, sd0: number, frameIdx = 0) => {
     const dsp = dspRef.current;
     const ds = dsCanvasRef.current;
@@ -329,7 +403,6 @@ export default function App() {
       } else if (modeRef.current === 'video' && videoRef.current) {
         dsx.drawImage(videoRef.current, sx0, sy0, cw, ch, 0, 0, DW, DH);
       } else {
-        // Draw test card directly scaled via transform into DW x DH (zero extra 640x480 canvas!)
         dsx.save();
         dsx.scale(DW / cw, DH / ch);
         dsx.translate(-sx0, -sy0);
@@ -346,6 +419,8 @@ export default function App() {
     const glitchOn = !!paramsRef.current.glitchOn;
     const ntscOn = !!paramsRef.current.ntscOn;
     const crtOn = !!paramsRef.current.crtOn;
+    const txtActive = !!(A.txtOn > 0.5 && customTextRef.current.trim().length > 0);
+    const txtBurn = (A.txtBurn ?? 1) >= 0.5;
 
     if (glitchOn) {
       if (A.blue > 0) {
@@ -357,8 +432,13 @@ export default function App() {
       }
     }
 
+    if (txtActive && txtBurn) {
+      drawCustomText(dsx, t, A, DW, DH);
+    }
+
+    const bwActive = (A.bwOn || 0) > 0.5;
     const needSignal =
-      ntscOn || glitchOn || eventsRef.current.length > 0 || Math.round(A.interlace) > 0;
+      ntscOn || glitchOn || bwActive || eventsRef.current.length > 0 || Math.round(A.interlace) > 0;
 
     let processed: Uint8ClampedArray | HTMLCanvasElement;
     if (needSignal) {
@@ -378,8 +458,49 @@ export default function App() {
           )
         : null;
       processed = wasmOut || dsp.process(sd, t, A, frameIdx, eventsRef.current, ntscOn, glitchOn);
+
+      let hvSag = 0;
+      if ((A.bwOn || 0) > 0.5 && (A.bwHvSag || 0) > 0.01) {
+        if (wasmOut) {
+          let sum = 0;
+          const step = Math.max(4, Math.floor(wasmOut.length / 256) & ~3);
+          let cnt = 0;
+          for (let i = 1; i < wasmOut.length; i += step) {
+            sum += wasmOut[i];
+            cnt++;
+          }
+          hvSag = (sum / Math.max(1, cnt * 255)) * (A.bwHvSag || 0) * 0.075;
+        } else {
+          hvSag = dsp.bwHvSagVal;
+        }
+      }
+
+      // Clean post-VHS text overlay drawn right before CRT scanlines
+      if (txtActive && !txtBurn) {
+        let post = postCanvasRef.current;
+        if (!post) {
+          post = document.createElement('canvas');
+          postCanvasRef.current = post;
+          postCtxRef.current = post.getContext('2d');
+        }
+        if (post.width !== DW || post.height !== DH) {
+          post.width = DW;
+          post.height = DH;
+          postImgRef.current = null;
+        }
+        const pcx = postCtxRef.current;
+        if (pcx) {
+          if (!postImgRef.current) postImgRef.current = pcx.createImageData(DW, DH);
+          postImgRef.current.data.set(processed);
+          pcx.putImageData(postImgRef.current, 0, 0);
+          drawCustomText(pcx, t, A, DW, DH);
+          processed = post;
+        }
+      }
+      crt.render(processed, A.cmp > 0 ? ds : null, DW, DH, S, A, crtOn, false, hvSag);
+      return;
     } else {
-      // Zero CPU readback when NTSC/Glitch/Events/Interlace are all off!
+      if (txtActive && !txtBurn) drawCustomText(dsx, t, A, DW, DH);
       processed = ds;
     }
 
@@ -399,13 +520,11 @@ export default function App() {
     glCrtRef.current = new WebGLCrtRenderer(canvas);
     dspRef.current.resize(320, 240);
 
-    // Try loading Rust WASM core asynchronously if compiled
     wasmRef.current.init().catch(() => {});
 
     const onResize = () => fitPreview();
     window.addEventListener('resize', onResize);
 
-    // Sync video frame arrival flag via requestVideoFrameCallback so we don't stall on redundant 60Hz video copies
     let hasNewVideoFrame = true;
     let rvfcId = 0;
     const vid = videoRef.current;
@@ -517,7 +636,7 @@ export default function App() {
     };
   }, []);
 
-  /* ---- Actions ---- */
+  /* ---- Media loading ---- */
   const loadFile = async (f: File | undefined | null) => {
     if (!f) return;
     const vid = videoRef.current;
@@ -557,8 +676,7 @@ export default function App() {
           });
       };
       const decoded = await audioRef.current.decodeFile(f);
-      if (decoded) vid.muted = true;
-      else vid.muted = false;
+      vid.muted = decoded;
     } else if (f.type.startsWith('image')) {
       const i = new Image();
       i.onload = () => {
@@ -573,6 +691,7 @@ export default function App() {
     }
   };
 
+  /* ---- Events ---- */
   const addEvent = (type: EventType, start: number, len: number, overrides?: ParamMap) => {
     const evs = eventsRef.current;
     const nextN = Math.max(0, ...evs.filter((x) => x.type === type).map((x) => x.n)) + 1;
@@ -649,23 +768,20 @@ export default function App() {
     setUiRevision((v) => v + 1);
   };
 
-  /* ---- Export (WebCodecs zero-copy GPU VideoFrame + fallback MediaRecorder) ---- */
-  const saveBlob = (blob: Blob, filename: string) => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  };
-
-  const handleSnapshot = () => {
+  /* ---- Native Save-As Snapshot & Export ---- */
+  const handleSnapshot = async () => {
     const oc = canvasRef.current;
     if (!oc) return;
-    oc.toBlob((blob) => {
-      if (!blob) return;
-      saveBlob(blob, `ntscrt-${Date.now()}.png`);
-      setStatusText('PNG snapshot downloaded.');
-    }, 'image/png');
+    const filename = `ntscrt-${Date.now()}.png`;
+    const dest = await pickSaveDestination(filename, 'png');
+    if (!dest) {
+      setStatusText('Snapshot save cancelled.');
+      return;
+    }
+    const blob = await new Promise<Blob | null>((res) => oc.toBlob(res, 'image/png'));
+    if (!blob) return;
+    const msg = await saveToDestination(dest, blob);
+    setStatusText(msg);
   };
 
   const seekVideoTo = (vid: HTMLVideoElement, s: number) =>
@@ -680,7 +796,7 @@ export default function App() {
       setTimeout(res, 2500);
     });
 
-  const exportRT = async () => {
+  const exportRT = async (saveDest: SaveDestination | null) => {
     const oc = canvasRef.current;
     const vid = videoRef.current;
     if (!oc || !vid || typeof MediaRecorder === 'undefined') {
@@ -708,13 +824,20 @@ export default function App() {
     rec.ondataavailable = (e) => {
       if (e.data.size) ch.push(e.data);
     };
-    rec.onstop = () => {
+    rec.onstop = async () => {
       vid.onended = null;
       setExporting(false);
       tlRef.current.loop = true;
       setLoopOn(true);
       vid.loop = true;
-      setExportResult({ blob: new Blob(ch, { type: `video/${ext}` }), ext });
+      const blob = new Blob(ch, { type: `video/${ext}` });
+      ch.length = 0;
+      if (saveDest && saveDest.kind !== 'download') {
+        const msg = await saveToDestination(saveDest, blob);
+        setStatusText(`${msg} (${(blob.size / 1048576).toFixed(1)} MB)`);
+      } else {
+        setExportResult({ blob, ext });
+      }
     };
     xstopRef.current = false;
     tlRef.current.loop = false;
@@ -749,10 +872,44 @@ export default function App() {
 
   const handleExport = async () => {
     if (xbusyRef.current) return;
-    if (typeof VideoEncoder === 'undefined') return exportRT();
+    if (typeof VideoEncoder === 'undefined') {
+      const dest = await pickSaveDestination(`ntscrt-${Date.now()}.webm`, 'webm');
+      if (!dest) {
+        setStatusText('Export cancelled.');
+        return;
+      }
+      return exportRT(dest);
+    }
+
     const oc = canvasRef.current;
     const vid = videoRef.current;
     if (!oc || !vid) return;
+
+    const fps = xfps || 30;
+    const PW = [640, 960, 1280][xq] || 960;
+    const hasA = modeRef.current === 'video' && !!audioRef.current.abuf;
+    const dur = tlRef.current.dur;
+    const N = Math.max(1, Math.floor(dur * fps));
+
+    setupSize(evalAll(0));
+    const DW = dspRef.current.dw;
+    const DH = dspRef.current.dh;
+    const S = Math.max(1, Math.round(PW / DW));
+    const W2 = (DW * S) & ~1;
+    const H2 = (DH * S) & ~1;
+
+    const cd = await pickCodec(W2, H2, hasA, fps, xfmt);
+    if (!cd) {
+      setStatusText('Selected format/codec is not supported on this device. Try Auto or MP4.');
+      return;
+    }
+
+    // Prompt Save-As immediately while user gesture is active!
+    const saveDest = await pickSaveDestination(`ntscrt-${Date.now()}.${cd.f}`, cd.f);
+    if (!saveDest) {
+      setStatusText('Export cancelled.');
+      return;
+    }
 
     xbusyRef.current = true;
     xstopRef.current = false;
@@ -761,29 +918,13 @@ export default function App() {
     vid.pause();
     audioRef.current.stop();
     tlRef.current.play = false;
+    glCrtRef.current?.resetPersistence();
+
+    const vch: EncodedChunk[] = [];
+    const ach: EncodedChunk[] = [];
 
     try {
-      const fps = xfps || 30;
-      const PW = [640, 960, 1280][xq] || 960;
-      const hasA = modeRef.current === 'video' && !!audioRef.current.abuf;
-      const dur = tlRef.current.dur;
-      const N = Math.max(1, Math.floor(dur * fps));
-      const plan = Array.from({ length: N }, (_, i) => i / fps);
-
-      setupSize(evalAll(0));
-      const DW = dspRef.current.dw;
-      const DH = dspRef.current.dh;
-      const S = Math.max(1, Math.round(PW / DW));
-      const OW = DW * S;
-      const OH = DH * S;
-      const W2 = OW & ~1;
-      const H2 = OH & ~1;
-
-      const cd = await pickCodec(W2, H2, hasA, fps);
-      if (!cd) throw new Error('No supported video encoder here.');
-
-      const vch: EncodedChunk[] = [];
-      const ach: EncodedChunk[] = [];
+      const plan = Array.from({ length: N }, (_, idx) => idx / fps);
       let vdesc: Uint8Array | null = null;
       let adesc: Uint8Array | null = null;
       let encErr: Error | null = null;
@@ -804,17 +945,23 @@ export default function App() {
           encErr = e;
         },
       });
+
+      const baseBitrate = [3.2e6, 6.2e6, 10.5e6][xqual] || 6.2e6;
       const vcfg: VideoEncoderConfig = {
         codec: cd.c,
         width: W2,
         height: H2,
-        bitrate: [3e6, 6e6, 10e6][xq] * (fps > 35 ? 1.35 : 1),
+        bitrate: Math.round(baseBitrate * (fps > 35 ? 1.3 : 1)),
         framerate: fps,
+        hardwareAcceleration: cd.hw,
+        latencyMode: 'realtime',
       };
-      if (cd.c.startsWith('avc')) (vcfg as VideoEncoderConfig & { avc?: { format: string } }).avc = { format: 'avc' };
+      if (cd.c.startsWith('avc')) {
+        (vcfg as VideoEncoderConfig & { avc?: { format: string } }).avc = { format: 'avc' };
+      }
       venc.configure(vcfg);
 
-      // If WebGL2 canvas matches W2xH2, VideoFrame reads GPU surface directly with zero 2D blit!
+      // Zero-copy GPU capture whenever DW*S === W2 && DH*S === H2 (guaranteed by even DW/DH!)
       const needCrop = oc.width !== W2 || oc.height !== H2;
       const xc = needCrop ? document.createElement('canvas') : null;
       const xcx = xc ? xc.getContext('2d') : null;
@@ -824,6 +971,7 @@ export default function App() {
       }
 
       const t0 = performance.now();
+      let lastReportMs = 0;
       let i = 0;
       dspRef.current.hasPrevSd = false;
 
@@ -840,16 +988,22 @@ export default function App() {
         venc.encode(vf, { keyFrame: i % (fps * 2) === 0 });
         vf.close();
         i++;
-        while (venc.encodeQueueSize > 8) await sleep(2);
+        while (venc.encodeQueueSize > 8) await sleep(1);
       };
 
-      const report = async () => {
-        const el = (performance.now() - t0) / 1000;
+      const maybeReport = async (force = false) => {
+        const now = performance.now();
+        if (!force && now - lastReportMs < 220) return;
+        lastReportMs = now;
+        const el = (now - t0) / 1000;
         const r = i / Math.max(0.1, el);
         const pct = (i / N) * (hasA ? 0.9 : 1);
         setProgress(pct);
         setStatusText(
-          `Rendering ${Math.round((i / N) * 100)}% · ${r.toFixed(1)} fps · ~${Math.max(0, Math.round((N - i) / r))}s left`
+          `Turbo Render ${Math.round((i / N) * 100)}% · ${r.toFixed(1)} fps · ~${Math.max(
+            0,
+            Math.round((N - i) / r)
+          )}s left`
         );
         await sleep(0);
       };
@@ -859,7 +1013,7 @@ export default function App() {
         vid.muted = true;
         vid.loop = false;
         await seekVideoTo(vid, 0);
-        let rate = 2.0;
+        let rate = 4.0;
         let dups = 0;
         let seen = 0;
         vid.playbackRate = rate;
@@ -891,11 +1045,11 @@ export default function App() {
           if (cnt > 1) dups += cnt - 1;
           if (seen % 15 === 0) {
             if (dups > 2) rate = Math.max(0.5, rate * 0.85);
-            else if (!dups && rate < 4) rate = Math.min(4, rate * 1.2);
+            else if (!dups && rate < 16) rate = Math.min(16, rate * 1.35);
             vid.playbackRate = rate;
             dups = 0;
           }
-          if (i % 10 === 0) await report();
+          await maybeReport();
         }
         vid.pause();
         vid.playbackRate = 1;
@@ -907,7 +1061,7 @@ export default function App() {
         if (modeRef.current === 'video') await seekVideoTo(vid, s);
         produce(s, evalAll(s), S, (i + 1) * 7919 + 7, i);
         await emit();
-        if (i % 8 === 0) await report();
+        if ((i & 3) === 0) await maybeReport();
       }
 
       if (xstopRef.current) {
@@ -915,6 +1069,7 @@ export default function App() {
         throw new Error('Stopped.');
       }
       await venc.flush();
+      venc.close();
       if (encErr) throw encErr;
 
       if (hasA) {
@@ -964,28 +1119,53 @@ export default function App() {
           while (aenc.encodeQueueSize > 20) await sleep(2);
         }
         await aenc.flush();
+        aenc.close();
         if (encErr) throw encErr;
       }
 
       setProgress(0.98);
-      setStatusText('Packaging file…');
-      await sleep(10);
+      setStatusText('Packaging & writing file…');
+      await sleep(5);
+
       const bytes =
         cd.f === 'mp4'
           ? muxMP4({ w: W2, h: H2, vch, vdesc, ach, adesc, sr: 48000 })
           : muxWebM({ w: W2, h: H2, vc: cd.c, vch, ach, dur: N / fps });
-      const blobBytes = new Uint8Array(bytes.byteLength);
-      blobBytes.set(bytes);
-      const blob = new Blob([blobBytes], { type: `video/${cd.f}` });
-      setProgress(null);
-      setExportResult({ blob, ext: cd.f });
+
+      // Free encoded chunk arrays immediately to keep 4GB RAM systems comfortable
+      vch.length = 0;
+      ach.length = 0;
+
+      const totalSec = ((performance.now() - t0) / 1000).toFixed(1);
+      const mb = (bytes.byteLength / 1048576).toFixed(1);
+
+      if (saveDest.kind !== 'download') {
+        const savedMsg = await saveToDestination(saveDest, bytes);
+        setProgress(null);
+        setStatusText(`${savedMsg} · ${mb} MB in ${totalSec}s`);
+        if (bytes.byteLength < 64 * 1024 * 1024) {
+          const previewBytes = new Uint8Array(bytes.byteLength);
+          previewBytes.set(bytes);
+          setExportResult({ blob: new Blob([previewBytes], { type: `video/${cd.f}` }), ext: cd.f });
+        }
+      } else {
+        const blobBytes = new Uint8Array(bytes.byteLength);
+        blobBytes.set(bytes);
+        const blob = new Blob([blobBytes], { type: `video/${cd.f}` });
+        setProgress(null);
+        setStatusText(`Rendered ${mb} MB (.${cd.f}) in ${totalSec}s.`);
+        setExportResult({ blob, ext: cd.f });
+      }
     } catch (e) {
+      vch.length = 0;
+      ach.length = 0;
       setProgress(null);
       setStatusText(`Export problem: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       xbusyRef.current = false;
       setExporting(false);
       if (vid) vid.loop = tlRef.current.loop;
+      glCrtRef.current?.resetPersistence();
       dirtyRef.current = 1;
     }
   };
@@ -1094,7 +1274,6 @@ export default function App() {
     );
   };
 
-  // Compute timeline keyframe timestamps for markers strip
   const keyTimestamps = (() => {
     void markersVersion;
     const set = new Set<number>();
@@ -1108,90 +1287,12 @@ export default function App() {
 
   return (
     <>
-      <div className="top">
-        <div
-          className={`view${dragOver ? ' drag' : ''}`}
-          id="vw"
-          ref={viewRef}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
-          }}
-        >
-          <canvas id="o" ref={canvasRef} />
+      <header className="studio-hdr">
+        <div className="studio-brand">
+          <h1>NTSCRT Studio</h1>
+          <span>VHS · ANALOG · CRT CONSOLE</span>
         </div>
-        <div className="tl">
-          <button
-            type="button"
-            id="pl"
-            ref={playBtnRef}
-            onClick={() => {
-              const vid = videoRef.current;
-              if (vid) audioRef.current.ensure(vid);
-              if (modeRef.current === 'video' && vid) {
-                if (vid.paused) vid.play().catch(() => {});
-                else vid.pause();
-                tlRef.current.play = !vid.paused;
-              } else {
-                tlRef.current.play = !tlRef.current.play;
-              }
-              dirtyRef.current = 1;
-            }}
-          >
-            ▶
-          </button>
-          <input
-            type="range"
-            id="sc"
-            ref={scrubRef}
-            min={0}
-            max={10}
-            step={0.01}
-            defaultValue={0}
-            onInput={(e) => seek(+(e.target as HTMLInputElement).value)}
-          />
-          <span id="tt" ref={timeTextRef} className="tl-time">
-            0.00s
-          </span>
-          <div className="mk" id="mk">
-            {eventsList.map((e) => {
-              const leftPct = (e.start / tlDur) * 100;
-              const widthPct = Math.max(
-                0.8,
-                ((e.len > 0 ? e.len : Math.max(0, tlDur - e.start)) / tlDur) * 100
-              );
-              return (
-                <b
-                  key={`bar-${e.id}`}
-                  style={{
-                    left: `${leftPct}%`,
-                    width: `${widthPct}%`,
-                    background: EC[e.type],
-                  }}
-                />
-              );
-            })}
-            {keyTimestamps.map((t) => (
-              <i
-                key={`kf-${t}`}
-                style={{ left: `${(t / tlDur) * 100}%` }}
-                onClick={() => seek(t)}
-              >
-                ◆
-              </i>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      <main>
-        <div className="bar">
+        <div className="studio-hdr-actions">
           <label className="b">
             Open image / video
             <input
@@ -1230,6 +1331,22 @@ export default function App() {
           </button>
           <button
             type="button"
+            id="bwb"
+            className={bwOnUi ? 'on' : ''}
+            title="Independent 1940s–1960s B&W Film & TV mode"
+            onClick={() => {
+              const next = !bwOnUi;
+              paramsRef.current.bwOn = next ? 1 : 0;
+              setBwOnUi(next);
+              const cb = inputRefs.current.bwOn;
+              if (cb instanceof HTMLInputElement) cb.checked = next;
+              dirtyRef.current = 1;
+            }}
+          >
+            B&amp;W 40s–60s
+          </button>
+          <button
+            type="button"
             id="byp"
             className={bypassOn ? 'on' : ''}
             onClick={() => {
@@ -1258,350 +1375,495 @@ export default function App() {
             ◐
           </button>
         </div>
+      </header>
 
-        <div className="bar">
-          <button
-            type="button"
-            id="ex"
-            className="on"
-            disabled={exporting}
-            onClick={handleExport}
-          >
-            ⬇ Export video
-          </button>
-          <select id="xq" value={xq} onChange={(e) => setXq(+e.target.value)}>
-            <option value={0}>640 wide</option>
-            <option value={1}>960 wide</option>
-            <option value={2}>1280 wide</option>
-          </select>
-          <select id="xfps" value={xfps} onChange={(e) => setXfps(+e.target.value)}>
-            <option value={24}>24 fps</option>
-            <option value={30}>30 fps</option>
-            <option value={60}>60 fps</option>
-          </select>
-          {exporting && (
-            <button
-              type="button"
-              id="xs"
-              onClick={() => {
-                xstopRef.current = true;
+      <div className="studio-shell">
+        <section>
+          <div className="top">
+            <div
+              className={`view${dragOver ? ' drag' : ''}`}
+              id="vw"
+              ref={viewRef}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
               }}
             >
-              Stop
-            </button>
-          )}
-        </div>
-
-        {progress !== null && <progress id="pg" value={progress} max={1} />}
-        <div id="st">
-          {exportResult ? (
-            <>
+              <canvas id="o" ref={canvasRef} />
+            </div>
+            <div className="tl">
               <button
                 type="button"
-                className="on"
+                id="pl"
+                ref={playBtnRef}
                 onClick={() => {
-                  saveBlob(exportResult.blob, `ntscrt-${Date.now()}.${exportResult.ext}`);
-                  setStatusText('Downloaded.');
-                  setExportResult(null);
+                  const vid = videoRef.current;
+                  if (vid) audioRef.current.ensure(vid);
+                  if (modeRef.current === 'video' && vid) {
+                    if (vid.paused) vid.play().catch(() => {});
+                    else vid.pause();
+                    tlRef.current.play = !vid.paused;
+                  } else {
+                    tlRef.current.play = !tlRef.current.play;
+                  }
+                  dirtyRef.current = 1;
                 }}
               >
-                Save video (.{exportResult.ext}, {(exportResult.blob.size / 1048576).toFixed(1)} MB)
-              </button>{' '}
+                ▶
+              </button>
+              <input
+                type="range"
+                id="sc"
+                ref={scrubRef}
+                min={0}
+                max={10}
+                step={0.01}
+                defaultValue={0}
+                onInput={(e) => seek(+(e.target as HTMLInputElement).value)}
+              />
+              <span id="tt" ref={timeTextRef} className="tl-time">
+                0.00s
+              </span>
+              <div className="mk" id="mk">
+                {eventsList.map((e) => {
+                  const leftPct = (e.start / tlDur) * 100;
+                  const widthPct = Math.max(
+                    0.8,
+                    ((e.len > 0 ? e.len : Math.max(0, tlDur - e.start)) / tlDur) * 100
+                  );
+                  return (
+                    <b
+                      key={`bar-${e.id}`}
+                      style={{
+                        left: `${leftPct}%`,
+                        width: `${widthPct}%`,
+                        background: EC[e.type],
+                      }}
+                    />
+                  );
+                })}
+                {keyTimestamps.map((t) => (
+                  <i
+                    key={`kf-${t}`}
+                    style={{ left: `${(t / tlDur) * 100}%` }}
+                    onClick={() => seek(t)}
+                  >
+                    ◆
+                  </i>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="deck-card">
+            <div className="deck-label">Export Master &amp; Transport</div>
+            <div className="bar">
               <button
                 type="button"
+                id="ex"
+                className="on"
+                disabled={exporting}
+                onClick={handleExport}
+              >
+                ⬇ Export video
+              </button>
+              <select
+                id="xfmt"
+                aria-label="Export video format"
+                value={xfmt}
+                onChange={(e) => setXfmt(e.target.value as ExportFormatId)}
+              >
+                <option value="auto">Auto (MP4 / WebM)</option>
+                <option value="mp4-h264">MP4 (H.264 Fast)</option>
+                <option value="mp4-high">MP4 (H.264 High)</option>
+                <option value="webm-vp9">WebM (VP9)</option>
+                <option value="webm-vp8">WebM (VP8 Fast)</option>
+              </select>
+              <select id="xq" value={xq} onChange={(e) => setXq(+e.target.value)}>
+                <option value={0}>640 wide</option>
+                <option value={1}>960 wide</option>
+                <option value={2}>1280 wide</option>
+              </select>
+              <select id="xfps" value={xfps} onChange={(e) => setXfps(+e.target.value)}>
+                <option value={24}>24 fps</option>
+                <option value={30}>30 fps</option>
+                <option value={60}>60 fps</option>
+              </select>
+              <select
+                id="xqual"
+                aria-label="Export quality"
+                value={xqual}
+                onChange={(e) => setXqual(+e.target.value)}
+              >
+                <option value={0}>Fast · 4GB RAM</option>
+                <option value={1}>Balanced HD</option>
+                <option value={2}>Max Bitrate</option>
+              </select>
+              {exporting && (
+                <button
+                  type="button"
+                  id="xs"
+                  onClick={() => {
+                    xstopRef.current = true;
+                  }}
+                >
+                  Stop
+                </button>
+              )}
+            </div>
+
+            {progress !== null && <progress id="pg" value={progress} max={1} />}
+            <div id="st">
+              {exportResult ? (
+                <div className="bar" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="on"
+                    onClick={async () => {
+                      const fname = `ntscrt-${Date.now()}.${exportResult.ext}`;
+                      const dest = await pickSaveDestination(fname, exportResult.ext);
+                      if (!dest) return;
+                      const msg = await saveToDestination(dest, exportResult.blob);
+                      setStatusText(msg);
+                      setExportResult(null);
+                    }}
+                  >
+                    Save video (.{exportResult.ext}, {(exportResult.blob.size / 1048576).toFixed(1)} MB)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setModalContent({ type: 'video', url: URL.createObjectURL(exportResult.blob) })
+                    }
+                  >
+                    Preview
+                  </button>
+                </div>
+              ) : (
+                statusText
+              )}
+            </div>
+
+            <div className="bar" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                id="step"
+                className={stepOn ? 'on' : ''}
+                onClick={() => {
+                  const next = !stepOn;
+                  tlRef.current.step = next;
+                  setStepOn(next);
+                  dirtyRef.current = 1;
+                }}
+              >
+                Step keys
+              </button>
+              <button
+                type="button"
+                id="lp"
+                className={loopOn ? 'on' : ''}
+                onClick={() => {
+                  const next = !loopOn;
+                  tlRef.current.loop = next;
+                  setLoopOn(next);
+                  if (videoRef.current) videoRef.current.loop = next;
+                }}
+              >
+                Loop
+              </button>
+              <button
+                type="button"
+                id="kc"
+                onClick={() => {
+                  keysRef.current = {};
+                  refreshKeys();
+                }}
+              >
+                Clear keys
+              </button>
+              <span className="len-wrap">
+                Length s
+                <input
+                  type="number"
+                  id="len"
+                  value={lenInput}
+                  min={1}
+                  max={600}
+                  onChange={(e) => {
+                    const v = Math.max(1, +e.target.value || 10);
+                    setLenInput(v);
+                    if (modeRef.current !== 'video') {
+                      tlRef.current.dur = v;
+                      if (scrubRef.current) scrubRef.current.max = String(v);
+                      refreshKeys();
+                    }
+                  }}
+                />
+              </span>
+              <button
+                type="button"
+                id="eq"
+                className={eqOn ? 'on' : ''}
+                onClick={() => {
+                  if (videoRef.current) audioRef.current.ensure(videoRef.current);
+                  const next = !eqOn;
+                  eqRef.current = next;
+                  setEqOn(next);
+                }}
+              >
+                Extra muffle
+              </button>
+              <button
+                type="button"
+                id="mu"
+                className={muteOn ? 'on' : ''}
+                onClick={() => {
+                  if (videoRef.current) audioRef.current.ensure(videoRef.current);
+                  const next = !muteOn;
+                  audioRef.current.setMuted(next);
+                  setMuteOn(next);
+                }}
+              >
+                Mute
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <main>
+          <div className="deck-card" style={{ marginTop: 0 }}>
+            <div className="deck-label">Presets &amp; Timeline Triggers</div>
+            <div className="bar">
+              <select
+                id="pre"
+                value={preVal}
+                onChange={(e) => {
+                  const name = e.target.value;
+                  setPreVal(name);
+                  if (!name) return;
+                  applyParamValues({ ...BASE_PARAMS, ...LOOKS[name] });
+                }}
+              >
+                <option value="">Look preset…</option>
+                {Object.keys(LOOKS).map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+              <select
+                id="crtp"
+                value={crtVal}
+                onChange={(e) => {
+                  const name = e.target.value;
+                  setCrtVal(name);
+                  if (!name) return;
+                  applyParamValues(CRTS[name]);
+                }}
+              >
+                <option value="">CRT shader…</option>
+                {Object.keys(CRTS).map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                id="look"
                 onClick={() =>
-                  setModalContent({ type: 'video', url: URL.createObjectURL(exportResult.blob) })
+                  setModalContent({
+                    type: 'json',
+                    text: JSON.stringify({
+                      P: paramsRef.current,
+                      K: keysRef.current,
+                      EVS: eventsRef.current,
+                      nid: nextIdRef.current,
+                      CT: customTextRef.current,
+                    }),
+                  })
                 }
               >
-                Preview
+                Look JSON
               </button>
-            </>
-          ) : (
-            statusText
-          )}
-        </div>
-
-        <div className="bar">
-          <button
-            type="button"
-            id="step"
-            className={stepOn ? 'on' : ''}
-            onClick={() => {
-              const next = !stepOn;
-              tlRef.current.step = next;
-              setStepOn(next);
-              dirtyRef.current = 1;
-            }}
-          >
-            Step keys
-          </button>
-          <button
-            type="button"
-            id="lp"
-            className={loopOn ? 'on' : ''}
-            onClick={() => {
-              const next = !loopOn;
-              tlRef.current.loop = next;
-              setLoopOn(next);
-              if (videoRef.current) videoRef.current.loop = next;
-            }}
-          >
-            Loop
-          </button>
-          <button
-            type="button"
-            id="kc"
-            onClick={() => {
-              keysRef.current = {};
-              refreshKeys();
-            }}
-          >
-            Clear keys
-          </button>
-          <span className="len-wrap">
-            Length s{' '}
-            <input
-              type="number"
-              id="len"
-              value={lenInput}
-              min={1}
-              max={600}
-              onChange={(e) => {
-                const v = Math.max(1, +e.target.value || 10);
-                setLenInput(v);
-                if (modeRef.current !== 'video') {
-                  tlRef.current.dur = v;
-                  if (scrubRef.current) scrubRef.current.max = String(v);
+              <button
+                type="button"
+                id="rst"
+                onClick={() => {
+                  clearEvents();
+                  keysRef.current = {};
+                  applyParamValues({ ...BASE_PARAMS });
+                  customTextRef.current = 'REC // CH-03';
+                  setCustomText('REC // CH-03');
+                  setPreVal('');
+                  setCrtVal('');
                   refreshKeys();
-                }
-              }}
-            />
-          </span>
-        </div>
+                }}
+              >
+                Reset
+              </button>
+            </div>
 
-        <div className="bar">
-          <button
-            type="button"
-            id="eq"
-            className={eqOn ? 'on' : ''}
-            onClick={() => {
-              if (videoRef.current) audioRef.current.ensure(videoRef.current);
-              const next = !eqOn;
-              eqRef.current = next;
-              setEqOn(next);
-            }}
-          >
-            Extra muffle
-          </button>
-          <button
-            type="button"
-            id="mu"
-            className={muteOn ? 'on' : ''}
-            onClick={() => {
-              if (videoRef.current) audioRef.current.ensure(videoRef.current);
-              const next = !muteOn;
-              audioRef.current.setMuted(next);
-              setMuteOn(next);
-            }}
-          >
-            Mute
-          </button>
-          <select
-            id="pre"
-            value={preVal}
-            onChange={(e) => {
-              const name = e.target.value;
-              setPreVal(name);
-              if (!name) return;
-              applyParamValues({ ...BASE_PARAMS, ...LOOKS[name] });
-            }}
-          >
-            <option value="">Look preset…</option>
-            {Object.keys(LOOKS).map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-          <select
-            id="crtp"
-            value={crtVal}
-            onChange={(e) => {
-              const name = e.target.value;
-              setCrtVal(name);
-              if (!name) return;
-              applyParamValues(CRTS[name]);
-            }}
-          >
-            <option value="">CRT shader…</option>
-            {Object.keys(CRTS).map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            id="look"
-            onClick={() =>
-              setModalContent({
-                type: 'json',
-                text: JSON.stringify({
-                  P: paramsRef.current,
-                  K: keysRef.current,
-                  EVS: eventsRef.current,
-                  nid: nextIdRef.current,
-                }),
-              })
-            }
-          >
-            Look JSON
-          </button>
-          <button
-            type="button"
-            id="rst"
-            onClick={() => {
-              clearEvents();
-              keysRef.current = {};
-              applyParamValues({ ...BASE_PARAMS });
-              setPreVal('');
-              setCrtVal('');
-              refreshKeys();
-            }}
-          >
-            Reset
-          </button>
-        </div>
-
-        <div className="bar" id="evb">
-          {(['track', 'scan', 'vhold', 'hhold', 'audio'] as EventType[]).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => addEvent(t, +tlRef.current.t.toFixed(2), DLEN[t])}
-            >
-              {t === 'track'
-                ? '＋ Tracking line'
-                : t === 'scan'
-                ? '＋ Scan line'
-                : t === 'vhold'
-                ? '＋ V-hold roll'
-                : t === 'hhold'
-                ? '＋ H-hold'
-                : '＋ Audio glitch'}
-            </button>
-          ))}
-          <button type="button" id="pack" onClick={loadReferencePack}>
-            Reference pack
-          </button>
-        </div>
-
-        <div id="evs">
-          {eventsList.map((ev) => (
-            <details open key={ev.id} id={`ev${ev.id}`}>
-              <summary>
-                <span style={{ color: EC[ev.type] }}>●</span> {EV[ev.type][0]} {ev.n}
+            <div className="bar" id="evb">
+              {(['track', 'scan', 'vhold', 'hhold', 'audio'] as EventType[]).map((t) => (
                 <button
+                  key={t}
                   type="button"
-                  className="x"
-                  style={{ marginLeft: 'auto' }}
-                  onClick={(x) => {
-                    x.preventDefault();
-                    delEvent(ev.id);
-                  }}
+                  onClick={() => addEvent(t, +tlRef.current.t.toFixed(2), DLEN[t])}
                 >
-                  ✕
+                  {t === 'track'
+                    ? '＋ Tracking line'
+                    : t === 'scan'
+                    ? '＋ Scan line'
+                    : t === 'vhold'
+                    ? '＋ V-hold roll'
+                    : t === 'hhold'
+                    ? '＋ H-hold'
+                    : '＋ Audio glitch'}
                 </button>
-              </summary>
-              <div className="bar">
-                <small>Start s</small>
-                <input
-                  type="number"
-                  step={0.1}
-                  min={0}
-                  value={ev.start}
-                  onChange={(e) => {
-                    ev.start = +e.target.value || 0;
-                    setEventsList([...eventsRef.current]);
-                    refreshKeys();
-                    dirtyRef.current = 1;
-                  }}
-                />
-                <small>Length s (0 = to end)</small>
-                <input
-                  type="number"
-                  step={0.1}
-                  min={0}
-                  value={ev.len}
-                  onChange={(e) => {
-                    ev.len = +e.target.value || 0;
-                    setEventsList([...eventsRef.current]);
-                    refreshKeys();
-                    dirtyRef.current = 1;
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    ev.start = +tlRef.current.t.toFixed(2);
-                    setEventsList([...eventsRef.current]);
-                    refreshKeys();
-                    dirtyRef.current = 1;
-                  }}
-                >
-                  @ playhead
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    EV[ev.type][1].forEach((it) => {
-                      const k = `e${ev.id}.${it[0]}`;
-                      if (!Array.isArray(it[2])) {
-                        const inp = inputRefs.current[k];
-                        setKey(k, tlRef.current.t, inp ? +inp.value : paramsRef.current[k]);
-                      }
-                    });
-                    refreshKeys();
-                  }}
-                >
-                  ◆ key all
-                </button>
-              </div>
-              {EV[ev.type][1].map((it) => renderControlRow(it, 1, `e${ev.id}.`))}
-            </details>
-          ))}
-        </div>
+              ))}
+              <button type="button" id="pack" onClick={loadReferencePack}>
+                Reference pack
+              </button>
+            </div>
+          </div>
 
-        <div id="side">
-          {SEC.map(([title, kz, fl, items], si) => (
-            <details key={title} open={si === 1 || si === 3 || si === 5}>
-              <summary>
-                {title}
-                {fl && (
-                  <input
-                    type="checkbox"
-                    defaultChecked={true}
-                    ref={(el) => {
-                      inputRefs.current[fl] = el;
+          <div id="evs">
+            {eventsList.map((ev) => (
+              <details open key={ev.id} id={`ev${ev.id}`}>
+                <summary>
+                  <span style={{ color: EC[ev.type] }}>●</span> {EV[ev.type][0]} {ev.n}
+                  <button
+                    type="button"
+                    className="x"
+                    style={{ marginLeft: 'auto' }}
+                    onClick={(x) => {
+                      x.preventDefault();
+                      delEvent(ev.id);
                     }}
-                    onClick={(e) => e.stopPropagation()}
+                  >
+                    ✕
+                  </button>
+                </summary>
+                <div className="bar">
+                  <small>Start s</small>
+                  <input
+                    type="number"
+                    step={0.1}
+                    min={0}
+                    value={ev.start}
                     onChange={(e) => {
-                      paramsRef.current[fl] = e.target.checked ? 1 : 0;
+                      ev.start = +e.target.value || 0;
+                      setEventsList([...eventsRef.current]);
+                      refreshKeys();
                       dirtyRef.current = 1;
                     }}
                   />
-                )}
-              </summary>
-              {items.map((it) => renderControlRow(it, kz, ''))}
-            </details>
-          ))}
-        </div>
+                  <small>Length s (0 = to end)</small>
+                  <input
+                    type="number"
+                    step={0.1}
+                    min={0}
+                    value={ev.len}
+                    onChange={(e) => {
+                      ev.len = +e.target.value || 0;
+                      setEventsList([...eventsRef.current]);
+                      refreshKeys();
+                      dirtyRef.current = 1;
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ev.start = +tlRef.current.t.toFixed(2);
+                      setEventsList([...eventsRef.current]);
+                      refreshKeys();
+                      dirtyRef.current = 1;
+                    }}
+                  >
+                    @ playhead
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      EV[ev.type][1].forEach((it) => {
+                        const k = `e${ev.id}.${it[0]}`;
+                        if (!Array.isArray(it[2])) {
+                          const inp = inputRefs.current[k];
+                          setKey(k, tlRef.current.t, inp ? +inp.value : paramsRef.current[k]);
+                        }
+                      });
+                      refreshKeys();
+                    }}
+                  >
+                    ◆ key all
+                  </button>
+                </div>
+                {EV[ev.type][1].map((it) => renderControlRow(it, 1, `e${ev.id}.`))}
+              </details>
+            ))}
+          </div>
 
-        <small>
-          Pipeline: crop → downscale → NTSC/VHS (composite Y/C + tape) → glitch events → CRT (mask +
-          halation + glass). Tap ◆ beside any slider to key it at the playhead.
-        </small>
-      </main>
+          <div id="side">
+            {SEC.map(([title, kz, fl, items], si) => (
+              <details key={title} open={si === 1 || si === 2 || si === 5}>
+                <summary>
+                  {title}
+                  {fl && (
+                    <input
+                      type="checkbox"
+                      defaultChecked={!!BASE_PARAMS[fl]}
+                      ref={(el) => {
+                        inputRefs.current[fl] = el;
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        paramsRef.current[fl] = e.target.checked ? 1 : 0;
+                        if (fl === 'bwOn') setBwOnUi(e.target.checked);
+                        dirtyRef.current = 1;
+                      }}
+                    />
+                  )}
+                </summary>
+                {fl === 'txtOn' && (
+                  <div className="txt-input-row">
+                    <span>Overlay text</span>
+                    <input
+                      id="txtVal"
+                      type="text"
+                      maxLength={80}
+                      placeholder="Type custom text (or toggle checkbox above)…"
+                      value={customText}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        customTextRef.current = val;
+                        setCustomText(val);
+                        if (val.trim() && !paramsRef.current.txtOn) {
+                          paramsRef.current.txtOn = 1;
+                          const cb = inputRefs.current.txtOn;
+                          if (cb instanceof HTMLInputElement) cb.checked = true;
+                        }
+                        dirtyRef.current = 1;
+                      }}
+                    />
+                  </div>
+                )}
+                {items.map((it) => renderControlRow(it, kz, ''))}
+              </details>
+            ))}
+          </div>
+
+          <small style={{ display: 'block', marginTop: 10 }}>
+            Pipeline: crop → downscale → NTSC/VHS (4:1:1 chroma, cross-color, AGC, oxide drops) → glitch events → custom text → CRT (mask + persistence + halation + glass). Tap ◆ beside any slider to key it at the playhead.
+          </small>
+        </main>
+      </div>
 
       <div
         className={`m${modalContent ? ' open' : ''}`}
@@ -1615,13 +1877,13 @@ export default function App() {
           {modalContent?.type === 'video' && <video controls playsInline src={modalContent.url} />}
           {modalContent?.type === 'json' && (
             <>
-              <b>Look JSON</b> <small>(settings, events and keys)</small>
+              <b>Look JSON</b> <small>(settings, events, custom text, and keys)</small>
               <textarea
                 id="t"
                 value={modalContent.text}
                 onChange={(e) => setModalContent({ type: 'json', text: e.target.value })}
               />
-              <p>
+              <p className="bar">
                 <button
                   type="button"
                   id="ap"
@@ -1632,6 +1894,7 @@ export default function App() {
                         K?: KeyframeMap;
                         EVS?: TimelineEvent[];
                         nid?: number;
+                        CT?: string;
                       };
                       clearEvents();
                       const importedEvs = j.EVS || [];
@@ -1642,6 +1905,10 @@ export default function App() {
                         j.nid || 1
                       );
                       setEventsList([...importedEvs]);
+                      if (typeof j.CT === 'string') {
+                        customTextRef.current = j.CT;
+                        setCustomText(j.CT);
+                      }
                       applyParamValues({ ...BASE_PARAMS, ...(j.P || {}) });
                       keysRef.current = j.K || {};
                       refreshKeys();
@@ -1652,7 +1919,7 @@ export default function App() {
                   }}
                 >
                   Apply
-                </button>{' '}
+                </button>
                 <button
                   type="button"
                   id="cp"
@@ -1670,7 +1937,7 @@ export default function App() {
             </>
           )}
           {modalContent && (
-            <p>
+            <p style={{ marginTop: 10, marginBottom: 0 }}>
               <button type="button" id="x" onClick={() => setModalContent(null)}>
                 Close
               </button>

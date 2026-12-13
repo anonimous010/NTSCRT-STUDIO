@@ -1,10 +1,43 @@
 use ntscrt_core::{render_crt_rgba, CrtBuffers, NtscrtParams, SignalProcessor, TimelineEvent};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::sync::Mutex;
 use tauri::State;
 
 struct NativeEngineState {
     dsp: Mutex<SignalProcessor>,
     crt: Mutex<CrtBuffers>,
+}
+
+#[tauri::command]
+async fn pick_save_path(default_name: String, ext: String) -> Result<Option<String>, String> {
+    let filter_label = match ext.as_str() {
+        "mp4" => "MP4 Video",
+        "webm" => "WebM Video",
+        "png" => "PNG Image",
+        _ => "Media File",
+    };
+    let file = rfd::AsyncFileDialog::new()
+        .set_file_name(&default_name)
+        .add_filter(filter_label, &[ext.as_str()])
+        .save_file()
+        .await;
+    Ok(file.map(|f| f.path().to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn write_file_chunk(path: String, data: Vec<u8>, append: bool) -> Result<(), String> {
+    let mut file = if append {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?
+    } else {
+        File::create(&path).map_err(|e| e.to_string())?
+    };
+    file.write_all(&data).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -52,7 +85,11 @@ pub fn run() {
             dsp: Mutex::new(SignalProcessor::new(320, 240)),
             crt: Mutex::new(CrtBuffers::new(640, 480)),
         })
-        .invoke_handler(tauri::generate_handler![process_frame_native])
+        .invoke_handler(tauri::generate_handler![
+            pick_save_path,
+            write_file_chunk,
+            process_frame_native
+        ])
         .run(tauri::generate_context!())
         .expect("error while running NTSCRT desktop application");
 }

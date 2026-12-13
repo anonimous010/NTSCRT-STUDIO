@@ -259,39 +259,94 @@ export function muxMP4(o: {
   const ov = ftyp.length + mlen + 8;
   const oa = ov + vsz;
   const moov = build(ov, oa);
-  const mdat = bx('mdat', ...vch.map((c) => c.data), ...(hasA ? ach.map((c) => c.data) : []));
-  return cat([ftyp, moov, mdat]);
+  const asz = hasA ? ach.reduce((a, c) => a + c.data.length, 0) : 0;
+  const mdatLen = 8 + vsz + asz;
+  const out = new Uint8Array(ftyp.length + moov.length + mdatLen);
+  let pos = 0;
+  out.set(ftyp, pos);
+  pos += ftyp.length;
+  out.set(moov, pos);
+  pos += moov.length;
+  out.set(u32(mdatLen), pos);
+  pos += 4;
+  out.set(str('mdat'), pos);
+  pos += 4;
+  for (const c of vch) {
+    out.set(c.data, pos);
+    pos += c.data.length;
+  }
+  if (hasA) {
+    for (const c of ach) {
+      out.set(c.data, pos);
+      pos += c.data.length;
+    }
+  }
+  return out;
 }
 
-export async function pickCodec(w: number, h: number, hasA: boolean, fps: number) {
-  const candidates: [string, 'mp4' | 'webm'][] = [
-    ['avc1.420028', 'mp4'],
-    ['vp09.00.10.08', 'webm'],
-    ['vp8', 'webm'],
-  ];
-  for (const [c, f] of candidates) {
-    try {
-      const vs = await VideoEncoder.isConfigSupported({
-        codec: c,
-        width: w,
-        height: h,
-        bitrate: 6e6,
-        framerate: fps,
-      });
-      if (!vs.supported) continue;
-      const ac = f === 'mp4' ? 'mp4a.40.2' : 'opus';
-      if (hasA) {
-        const as = await AudioEncoder.isConfigSupported({
-          codec: ac,
-          sampleRate: 48000,
-          numberOfChannels: 2,
-          bitrate: 128000,
+export type ExportFormatId = 'auto' | 'mp4-h264' | 'mp4-high' | 'webm-vp9' | 'webm-vp8';
+
+export async function pickCodec(
+  w: number,
+  h: number,
+  hasA: boolean,
+  fps: number,
+  format: ExportFormatId = 'auto'
+) {
+  const byFormat: Record<ExportFormatId, [string, 'mp4' | 'webm'][]> = {
+    auto: [
+      ['avc1.420028', 'mp4'],
+      ['avc1.640028', 'mp4'],
+      ['vp09.00.10.08', 'webm'],
+      ['vp8', 'webm'],
+    ],
+    'mp4-h264': [
+      ['avc1.420028', 'mp4'],
+      ['avc1.4d0028', 'mp4'],
+      ['avc1.42001f', 'mp4'],
+    ],
+    'mp4-high': [
+      ['avc1.640028', 'mp4'],
+      ['avc1.4d0028', 'mp4'],
+      ['avc1.420028', 'mp4'],
+    ],
+    'webm-vp9': [
+      ['vp09.00.10.08', 'webm'],
+      ['vp8', 'webm'],
+    ],
+    'webm-vp8': [
+      ['vp8', 'webm'],
+      ['vp09.00.10.08', 'webm'],
+    ],
+  };
+
+  const candidates = byFormat[format] || byFormat.auto;
+  for (const hw of ['prefer-hardware', 'no-preference'] as const) {
+    for (const [c, f] of candidates) {
+      try {
+        const vs = await VideoEncoder.isConfigSupported({
+          codec: c,
+          width: w,
+          height: h,
+          bitrate: 6e6,
+          framerate: fps,
+          hardwareAcceleration: hw,
         });
-        if (!as.supported) continue;
+        if (!vs.supported) continue;
+        const ac = f === 'mp4' ? 'mp4a.40.2' : 'opus';
+        if (hasA) {
+          const as = await AudioEncoder.isConfigSupported({
+            codec: ac,
+            sampleRate: 48000,
+            numberOfChannels: 2,
+            bitrate: 128000,
+          });
+          if (!as.supported) continue;
+        }
+        return { c, f, ac, hw };
+      } catch {
+        // try next
       }
-      return { c, f, ac };
-    } catch {
-      // try next
     }
   }
   return null;
