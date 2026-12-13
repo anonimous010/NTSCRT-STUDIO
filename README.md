@@ -1,61 +1,123 @@
-# NTSCRT Web & Desktop (Rust + WebGL2 + Tauri)
+# NTSCRT Studio — Real-Time NTSC, VHS & Vintage CRT Analog Signal Simulator
 
-High-speed NTSC, VHS, Glitch, and CRT video/image studio preserving the exact interface and signal pipeline of **NTSCRT Web**, upgraded for maximum speed and minimal memory usage:
+[![GitHub Actions Build Status](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml/badge.svg)](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/PabloEmir/ntscrt?include_prereleases=true&display_name=tag)](https://github.com/PabloEmir/ntscrt/releases)
+[![Rust + WASM SIMD](https://img.shields.io/badge/Rust-WASM%20SIMD-orange)](https://github.com/PabloEmir/ntscrt)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://github.com/PabloEmir/ntscrt)
+[![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 
-- **WebGL2 GPU CRT & Halation Shader (`src/engine/webglCrt.ts`)**: Curvature, RGB subpixel convergence, scanline beam spread, phosphor masks (Aperture grille, Slot mask, Shadow mask, Wide grille), 2-pass additive halation bloom, glass glare, rounded bezel, and compare split run directly on the GPU—eliminating ~54 MB of CPU lookup maps and 1.2M-pixel CPU loops.
-- **Zero-Allocation Pooled Signal DSP (`crates/ntscrt-core` + `src/engine/signalDsp.ts`)**: Pre-allocated scanline buffers with zero per-frame GC churn, direct source downscaling without intermediate 1080p canvases, and `requestVideoFrameCallback`-synchronized video playback + zero-copy WebCodecs `VideoFrame` export.
-- **Rust Core (`crates/ntscrt-core`)**: Compiles both to **SIMD WebAssembly** (`--features wasm`) for the browser and to native multi-threaded (`rayon`) desktop binaries via **Tauri v2 (`src-tauri`)**.
+**NTSCRT Studio** is a real-time **NTSC simulator**, **VHS effect** processor, **CRT shader** studio, and **analog TV filter** for video and images. It combines a purpose-built Rust/WebAssembly signal pipeline with GPU rendering to recreate the color artifacts, sync instability, scanlines, phosphor glow, halation, and magnetic-tape look of vintage television. The project also goes beyond modern NTSC: it includes a historically inspired **vintage black and white television** mode recreating 1940s–1950s P4 phosphor sets with monochrome CRT geometry and signal behavior.
 
----
+Built from scratch in **Rust**, **TypeScript**, and **Tauri**, NTSCRT Studio runs in the browser through **WebAssembly (WASM SIMD)** and as a native desktop app. Its WebGL2 **CRT shader** handles curvature, phosphor masks, halation, beam spread, and bezel effects on the GPU, while a pooled Rust signal-DSP core processes video efficiently. Timeline keyframes, live triggers, still-image processing, and hardware-accelerated **WebCodecs GPU video export** with `VideoEncoder` MP4/WebM output keep the complete analog-signal workflow fast and interactive.
 
-## Automated GitHub Builds (`.exe` & `.AppImage`)
+## Why NTSCRT Studio Is Different
 
-This repository includes `.github/workflows/build-release.yml`, which automatically tests the Rust crate, compiles the WASM accelerator, and builds:
-- **Windows**: `NTSCRT-portable.exe` and NSIS installer `.exe`
-- **Linux**: `.AppImage` and `.deb`
+- **From-scratch analog architecture:** a Rust/WASM SIMD core—not a collection of post-processing presets.
+- **True vintage B&W television:** 1940s–1950s P4 phosphor and monochrome CRT simulation, not just a grayscale filter.
+- **NTSC and VHS color recreation:** composite artifacts, chroma breakup, jitter, noise, bleed, and tape-like distortion.
+- **GPU-first CRT rendering:** WebGL2 shaders for curvature, phosphor masks, scanlines, bloom, halation, glare, and bezel comparison.
+- **Live creative timeline:** keyframes and live triggers animate analog parameters during playback or an export.
+- **Fast GPU export:** hardware `VideoEncoder` MP4/WebM export through WebCodecs instead of slow CPU-only rendering.
+- **Web and desktop:** the same Rust/TypeScript experience runs in a browser and in a native Tauri desktop app.
 
-### Push to GitHub to Build Automatically
+## Key Features
+
+- Real-time NTSC, VHS, glitch, halation, and CRT image/video processing
+- Vintage monochrome television mode with P4 phosphor and selectable CRT geometry
+- Aperture grille, slot mask, shadow mask, and wide grille phosphor masks
+- Curved glass, scanline beam spread, RGB convergence, glass glare, and rounded bezel controls
+- Composite color artifacts, chroma noise, horizontal/vertical sync instability, and tracking distortions
+- Timeline with keyframes and live parameter triggers
+- Image import and still-image rendering
+- Zero-allocation pooled signal buffers and zero-copy browser video-frame export
+- WebGL2 GPU CRT pipeline plus SIMD-accelerated Rust DSP
+- Native Tauri desktop builds and hardware-accelerated WebCodecs video export
+
+## Screenshots
+
+### Studio Interface
+
+![NTSCRT Studio](docs/preview-studio.png)
+
+### Vintage Black & White Television
+
+![Vintage B&W TV](docs/preview-bw.png)
+
+> Screenshot assets are stored under [`docs/`](docs/). Add or replace the preview images while keeping the paths above for stable README links.
+
+## Download & Quick Start
+
+### Desktop Downloads
+
+Download portable executables and Linux packages from the [GitHub Releases page](https://github.com/PabloEmir/ntscrt/releases):
+
+- **Windows:** portable `.exe` and NSIS `.exe` installer
+- **Linux:** `.AppImage` and `.deb` package
+- **Web:** run the TypeScript/Vite web app locally or deploy it to a static host
+
+> Published release assets are generated by the Build Rust Core workflow and may use a prerelease tag while v1.0.0 is being prepared.
+
+### Run the Web App
+
 ```bash
-git add .
-git commit -m "feat: Rust + WebGL2 accelerated NTSCRT with Tauri desktop builds"
-git branch -M main
-git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
-git push -u origin main
+npm install
+npm run dev
 ```
-Once pushed, open **Actions → Build Rust Core, Windows .exe & Linux .AppImage** in your GitHub repository to download the `.exe` and `.AppImage` artifacts (or push a tag like `git tag v0.1.0 && git push origin v0.1.0` to publish a GitHub Release automatically).
 
----
+Open the local URL printed by Vite. The browser build can optionally use the Rust SIMD WebAssembly accelerator.
 
-## Compiling Locally
+### Build the Rust/WASM Core
 
-### Prerequisites
-- [Rust & Cargo](https://rustup.rs/) (`rustup target add wasm32-unknown-unknown`)
-- [Node.js 22+](https://nodejs.org/)
-- [wasm-pack](https://rustwasm.github.io/wasm-pack/installer/) (`cargo install wasm-pack`)
-- Tauri CLI (`cargo install tauri-cli --version "^2"`)
-
-### 1. Build the Rust WASM Module (Optional for Web, Auto-loaded if Present)
 ```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack
 RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
 ```
 
-### 2. Compile Windows `.exe` (on Windows)
-Install Visual Studio Build Tools (C++ workload) and WebView2, then run:
+### Build the Tauri Desktop App
+
+#### Prerequisites
+
+- [Rust and Cargo](https://rustup.rs/)
+- [Node.js 22+](https://nodejs.org/)
+- Tauri v2 and the platform WebView/GTK build dependencies
+
 ```bash
 npm install
 cargo tauri build
 ```
-Outputs:
-- Portable executable: `src-tauri/target/release/ntscrt-desktop.exe`
-- Installer: `src-tauri/target/release/bundle/nsis/NTSCRT_0.1.0_x64-setup.exe`
 
-### 3. Compile Linux `.AppImage` (on Ubuntu/Debian Linux)
-Install system WebKit/AppImage dependencies:
-```bash
-sudo apt-get update
-sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libgtk-3-dev
-npm install
-NO_STRIP=true cargo tauri build --bundles appimage
-```
-Output:
-- AppImage: `src-tauri/target/release/bundle/appimage/NTSCRT_0.1.0_amd64.AppImage`
+## Tech Stack
+
+- **Rust** — native signal processing and SIMD WebAssembly acceleration
+- **WebAssembly SIMD** — efficient browser-side DSP and frame processing
+- **TypeScript** — application and timeline logic
+- **WebGL2** — CRT shaders, phosphor masks, halation, and GPU presentation
+- **WebCodecs** — `VideoEncoder` and GPU-oriented browser video export
+- **Tauri v2** — native Windows and Linux desktop packaging
+- **Vite** — web development and static builds
+- **GitHub Actions** — repeatable Windows `.exe` and Linux `.AppImage` builds
+
+## Roadmap
+
+- RF/antenna modulation and demodulation modes
+- Period-specific VHS generations: 1970s, 1980s, and 1990s
+- Additional vintage television standards and monochrome phosphors
+- Expanded RF noise, multipath, tuning, and weak-signal behavior
+- Broader timeline automation, preset sharing, and repeatable render projects
+- Additional export formats and encode-quality controls
+- macOS desktop builds
+
+## Contributing
+
+Issues and pull requests are welcome. Bug reports should include the operating system, browser or desktop build, reproduction steps, and export settings or shader configuration when relevant.
+
+## Español
+
+NTSCRT Studio es un simulador de señal analógica para recrear NTSC, VHS y televisores CRT antiguos en tiempo real. Incluye una versión monocromática inspirada en televisores de los años 40 y 50 con fósforo P4, aceleración Rust/WASM SIMD y exportación WebCodecs GPU para escritorio y navegador.
+
+## Links
+
+- [GitHub Releases](https://github.com/PabloEmir/ntscrt/releases)
+- [Build workflow](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml)
+- [Repository](https://github.com/PabloEmir/ntscrt)
