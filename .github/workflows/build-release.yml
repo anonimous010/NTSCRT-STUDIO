@@ -1,12 +1,16 @@
 name: Build Rust Core, Windows .exe & Linux .AppImage
 
 on:
-  push:
-    branches: ["main", "master"]
-    tags: ["v*"]
-  pull_request:
-    branches: ["main", "master"]
   workflow_dispatch:
+    inputs:
+      confirmar_compilacion:
+        description: "¿Seguro que deseas compilar Rust, WASM, .exe y .AppImage?"
+        type: choice
+        required: true
+        default: "no"
+        options:
+          - "no"
+          - "si"
 
 permissions:
   contents: write
@@ -14,6 +18,7 @@ permissions:
 jobs:
   verify-rust-and-web:
     name: Test Rust Core & Web Build
+    if: ${{ inputs.confirmar_compilacion == 'si' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -55,6 +60,7 @@ jobs:
   build-desktop:
     name: Build Desktop (${{ matrix.platform }})
     needs: verify-rust-and-web
+    if: ${{ inputs.confirmar_compilacion == 'si' }}
     strategy:
       fail-fast: false
       matrix:
