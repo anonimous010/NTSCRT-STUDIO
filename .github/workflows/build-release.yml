@@ -119,15 +119,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p artifacts
-          cp src-tauri/target/${{ matrix.target }}/release/ntscrt-desktop.exe artifacts/NTSCRT-portable.exe || true
-          find src-tauri/target/${{ matrix.target }}/release/bundle -type f -name "*.exe" -exec cp {} artifacts/ \;
+          cp target/${{ matrix.target }}/release/ntscrt-desktop.exe artifacts/NTSCRT-portable.exe || true
+          find target/${{ matrix.target }}/release/bundle -type f -name "*.exe" -exec cp {} artifacts/ \;
 
       - name: Collect Linux .AppImage
         if: matrix.platform == 'ubuntu-22.04'
         shell: bash
         run: |
           mkdir -p artifacts
-          find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.AppImage" -o -name "*.deb" \) -exec cp {} artifacts/ \;
+          find target/${{ matrix.target }}/release/bundle -type f \( -name "*.AppImage" -o -name "*.deb" \) -exec cp {} artifacts/ \;
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
