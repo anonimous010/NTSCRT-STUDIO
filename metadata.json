@@ -1,0 +1,6 @@
+{
+  "name": "NTSCRT Web – VHS, Glitch, CRT",
+  "description": "High-speed GPU & Rust-accelerated NTSC, VHS, Glitch, and CRT video/image processor with timeline keyframes, audio tape simulation, and fast WebCodecs export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

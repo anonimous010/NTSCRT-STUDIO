@@ -1,0 +1,306 @@
+export interface EncodedChunk {
+  ts: number;
+  dur: number;
+  key: boolean;
+  data: Uint8Array;
+}
+
+type ByteLike = Uint8Array | number[];
+
+const cat = (a: Uint8Array[]): Uint8Array => {
+  let n = 0;
+  for (const x of a) n += x.length;
+  const o = new Uint8Array(n);
+  let p = 0;
+  for (const x of a) {
+    o.set(x, p);
+    p += x.length;
+  }
+  return o;
+};
+
+const U8 = (x: ByteLike): Uint8Array => (x instanceof Uint8Array ? x : Uint8Array.from(x));
+const str = (s: string): Uint8Array => Uint8Array.from([...s].map((c) => c.charCodeAt(0)));
+const idb = (n: number): Uint8Array => {
+  const b: number[] = [];
+  while (n > 0) {
+    b.unshift(n & 255);
+    n = Math.floor(n / 256);
+  }
+  return Uint8Array.from(b);
+};
+const EB = (id: number, ...c: ByteLike[]): Uint8Array => {
+  const d = cat(c.map(U8));
+  const n = d.length;
+  return cat([
+    idb(id),
+    Uint8Array.from([1, 0, 0, 0, (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]),
+    d,
+  ]);
+};
+const uint = (v: number): Uint8Array => {
+  const b: number[] = [];
+  do {
+    b.unshift(v & 255);
+    v = Math.floor(v / 256);
+  } while (v > 0);
+  return Uint8Array.from(b);
+};
+const f64 = (v: number): Uint8Array => {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setFloat64(0, v);
+  return b;
+};
+
+export function muxWebM(o: {
+  w: number;
+  h: number;
+  vc: string;
+  vch: EncodedChunk[];
+  ach: EncodedChunk[];
+  dur: number;
+}): Uint8Array {
+  const { w, h, vc, vch, ach, dur } = o;
+  const hdr = EB(
+    0x1a45dfa3,
+    EB(0x4286, [1]),
+    EB(0x42f7, [1]),
+    EB(0x42f2, [4]),
+    EB(0x42f3, [8]),
+    EB(0x4282, str('webm')),
+    EB(0x4287, [4]),
+    EB(0x4285, [2])
+  );
+  const info = EB(
+    0x1549a966,
+    EB(0x2ad7b1, uint(1e6)),
+    EB(0x4d80, str('NTSCRT Web')),
+    EB(0x5741, str('NTSCRT Web')),
+    EB(0x4489, f64(dur * 1000))
+  );
+  const tr: Uint8Array[] = [
+    EB(
+      0xae,
+      EB(0xd7, [1]),
+      EB(0x73c5, [1]),
+      EB(0x83, [1]),
+      EB(0x86, str(vc.startsWith('vp8') ? 'V_VP8' : 'V_VP9')),
+      EB(0xe0, EB(0xb0, uint(w)), EB(0xba, uint(h)))
+    ),
+  ];
+  if (ach && ach.length) {
+    tr.push(
+      EB(
+        0xae,
+        EB(0xd7, [2]),
+        EB(0x73c5, [2]),
+        EB(0x83, [2]),
+        EB(0x86, str('A_OPUS')),
+        EB(0x63a2, [79, 112, 117, 115, 72, 101, 97, 100, 1, 2, 56, 1, 128, 187, 0, 0, 0, 0, 0]),
+        EB(0x56aa, uint(6500000)),
+        EB(0x56bb, uint(80000000)),
+        EB(0xe1, EB(0xb5, f64(48000)), EB(0x9f, [2]))
+      )
+    );
+  }
+  const all = [...vch.map((c) => ({ ...c, tn: 1 })), ...(ach || []).map((c) => ({ ...c, tn: 2 }))].sort(
+    (a, b) => a.ts - b.ts || a.tn - b.tn
+  );
+  const cl: Uint8Array[] = [];
+  let cur: Uint8Array[] | null = null;
+  let c0 = 0;
+  for (const c of all) {
+    const ms = Math.round(c.ts / 1000);
+    if (!cur || ms - c0 >= 2000 || (c.tn === 1 && c.key && ms - c0 >= 1000)) {
+      if (cur) cl.push(EB(0x1f43b675, EB(0xe7, uint(c0)), ...cur));
+      cur = [];
+      c0 = ms;
+    }
+    const rel = ms - c0;
+    cur.push(EB(0xa3, [0x80 | c.tn, (rel >> 8) & 255, rel & 255, c.key ? 0x80 : 0], c.data));
+  }
+  if (cur) cl.push(EB(0x1f43b675, EB(0xe7, uint(c0)), ...cur));
+  return cat([hdr, EB(0x18538067, info, EB(0x1654ae6b, ...tr), ...cl)]);
+}
+
+const u32 = (n: number): number[] => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+const u16 = (n: number): number[] => [(n >> 8) & 255, n & 255];
+const bx = (t: string, ...c: ByteLike[]): Uint8Array => {
+  const d = cat(c.map(U8));
+  return cat([Uint8Array.from(u32(d.length + 8)), str(t), d]);
+};
+const fb = (t: string, v: number, f: number, ...c: ByteLike[]): Uint8Array =>
+  bx(t, [v, (f >> 16) & 255, (f >> 8) & 255, f & 255], ...c);
+
+const MAT = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
+
+function tbl(ch: EncodedChunk[], ts: number, last?: number) {
+  const dts = ch.map((c) => Math.round((c.ts * ts) / 1e6));
+  const du = dts.map((d, i) =>
+    i < dts.length - 1 ? dts[i + 1] - d : Math.max(1, Math.round(((last || ch[i].dur || 33333) * ts) / 1e6))
+  );
+  const st: [number, number][] = [];
+  for (const d of du) {
+    const l = st[st.length - 1];
+    if (l && l[1] === d) l[0]++;
+    else st.push([1, d]);
+  }
+  return { st, dur: du.reduce((a, b) => a + b, 0) };
+}
+
+export function muxMP4(o: {
+  w: number;
+  h: number;
+  vch: EncodedChunk[];
+  vdesc: Uint8Array | null;
+  ach: EncodedChunk[];
+  adesc: Uint8Array | null;
+  sr: number;
+}): Uint8Array {
+  const { w, h, vch, vdesc, ach, adesc, sr } = o;
+  const hasA = ach && ach.length > 0;
+  const adsc = adesc || new Uint8Array([0x11, 0x90]);
+  if (!vdesc) throw new Error('Missing AVC decoderConfig description.');
+  const vt = tbl(vch, 90000);
+  const at = hasA ? tbl(ach, sr, (1024 * 1e6) / sr) : null;
+  const durMs = Math.round(Math.max(vt.dur / 90, at ? (at.dur * 1000) / sr : 0));
+  const ftyp = bx('ftyp', str('isom'), u32(512), str('isom'), str('iso2'), str('avc1'), str('mp41'));
+  const vsz = vch.reduce((a, c) => a + c.data.length, 0);
+
+  const stbl = (en: Uint8Array, t: { st: [number, number][] }, ch: EncodedChunk[], off: number, keys: number[] | null) =>
+    bx(
+      'stbl',
+      fb('stsd', 0, 0, u32(1), en),
+      fb('stts', 0, 0, u32(t.st.length), ...t.st.flatMap((s) => [u32(s[0]), u32(s[1])])),
+      ...(keys ? [fb('stss', 0, 0, u32(keys.length), ...keys.map((k) => u32(k)))] : []),
+      fb('stsc', 0, 0, u32(1), u32(1), u32(ch.length), u32(1)),
+      fb('stsz', 0, 0, u32(0), u32(ch.length), ...ch.map((c) => u32(c.data.length))),
+      fb('stco', 0, 0, u32(1), u32(off))
+    );
+  const dinf = bx('dinf', fb('dref', 0, 0, u32(1), fb('url ', 0, 1)));
+  const trak = (id: number, ts: number, dur: number, hd: string, tn: string, minf: Uint8Array, wh?: number[]) =>
+    bx(
+      'trak',
+      fb(
+        'tkhd',
+        0,
+        3,
+        u32(0),
+        u32(0),
+        u32(id),
+        u32(0),
+        u32(Math.round((dur * 1000) / ts)),
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        tn === 'soun' ? [1, 0] : [0, 0],
+        [0, 0],
+        MAT,
+        wh || [0, 0, 0, 0, 0, 0, 0, 0]
+      ),
+      bx(
+        'mdia',
+        fb('mdhd', 0, 0, u32(0), u32(0), u32(ts), u32(dur), [0x55, 0xc4, 0, 0]),
+        fb('hdlr', 0, 0, u32(0), str(tn), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], str(hd + '\0')),
+        minf
+      )
+    );
+
+  const build = (ov: number, oa: number) => {
+    const avc = bx(
+      'avc1',
+      [0, 0, 0, 0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      u16(w),
+      u16(h),
+      [0, 0x48, 0, 0],
+      [0, 0x48, 0, 0],
+      [0, 0, 0, 0],
+      [0, 1],
+      new Uint8Array(32),
+      [0, 0x18, 0xff, 0xff],
+      bx('avcC', vdesc)
+    );
+    const keys = vch.map((c, i) => (c.key ? i + 1 : 0)).filter(Boolean);
+    const vtr = trak(
+      1,
+      90000,
+      vt.dur,
+      'VideoHandler',
+      'vide',
+      bx('minf', fb('vmhd', 0, 1, [0, 0, 0, 0, 0, 0, 0, 0]), dinf, stbl(avc, vt, vch, ov, keys)),
+      [...u16(w), 0, 0, ...u16(h), 0, 0]
+    );
+    let atr: Uint8Array = new Uint8Array(0);
+    if (hasA && at) {
+      const dsi = [5, adsc.length, ...adsc];
+      const dcd = [4, 13 + dsi.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...dsi];
+      const es = [3, 6 + dcd.length, 0, 0, 0, ...dcd, 6, 1, 2];
+      const mp4a = bx(
+        'mp4a',
+        [0, 0, 0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        u16(2),
+        u16(16),
+        [0, 0, 0, 0],
+        u16(sr),
+        [0, 0],
+        fb('esds', 0, 0, es)
+      );
+      atr = trak(2, sr, at.dur, 'SoundHandler', 'soun', bx('minf', fb('smhd', 0, 0, [0, 0, 0, 0]), dinf, stbl(mp4a, at, ach, oa, null)));
+    }
+    return bx(
+      'moov',
+      fb('mvhd', 0, 0, u32(0), u32(0), u32(1000), u32(durMs), u32(0x10000), [1, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], MAT, new Uint8Array(24), u32(hasA ? 3 : 2)),
+      vtr,
+      atr
+    );
+  };
+
+  const mlen = build(0, 0).length;
+  const ov = ftyp.length + mlen + 8;
+  const oa = ov + vsz;
+  const moov = build(ov, oa);
+  const mdat = bx('mdat', ...vch.map((c) => c.data), ...(hasA ? ach.map((c) => c.data) : []));
+  return cat([ftyp, moov, mdat]);
+}
+
+export async function pickCodec(w: number, h: number, hasA: boolean, fps: number) {
+  const candidates: [string, 'mp4' | 'webm'][] = [
+    ['avc1.420028', 'mp4'],
+    ['vp09.00.10.08', 'webm'],
+    ['vp8', 'webm'],
+  ];
+  for (const [c, f] of candidates) {
+    try {
+      const vs = await VideoEncoder.isConfigSupported({
+        codec: c,
+        width: w,
+        height: h,
+        bitrate: 6e6,
+        framerate: fps,
+      });
+      if (!vs.supported) continue;
+      const ac = f === 'mp4' ? 'mp4a.40.2' : 'opus';
+      if (hasA) {
+        const as = await AudioEncoder.isConfigSupported({
+          codec: ac,
+          sampleRate: 48000,
+          numberOfChannels: 2,
+          bitrate: 128000,
+        });
+        if (!as.supported) continue;
+      }
+      return { c, f, ac };
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+export function copyBuf(d: AllowSharedBufferSource | null | undefined): Uint8Array | null {
+  if (!d) return null;
+  if (ArrayBuffer.isView(d)) {
+    return new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice();
+  }
+  return new Uint8Array(d).slice();
+}

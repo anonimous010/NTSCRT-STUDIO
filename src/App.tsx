@@ -1,0 +1,1685 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  CRTS,
+  DLEN,
+  EC,
+  EV,
+  LOOKS,
+  OSD_COLORS,
+  OSD_LABELS,
+  SEC,
+  createBaseParams,
+  createDefaultEventParams,
+  type ControlDef,
+  type EventType,
+  type KeyframeMap,
+  type ParamMap,
+  type RangeControlDef,
+  type TimelineEvent,
+} from './engine/presets';
+import { WebGLCrtRenderer } from './engine/webglCrt';
+import { SignalDsp } from './engine/signalDsp';
+import { AudioEngine, computeAudioFx } from './engine/audioEngine';
+import { copyBuf, muxMP4, muxWebM, pickCodec, type EncodedChunk } from './engine/muxer';
+import { RustWasmAccelerator } from './engine/wasmBridge';
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const BASE_PARAMS = createBaseParams();
+
+type SourceMode = 'demo' | 'image' | 'video';
+
+export default function App() {
+  const viewRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const scrubRef = useRef<HTMLInputElement>(null);
+  const timeTextRef = useRef<HTMLSpanElement>(null);
+  const playBtnRef = useRef<HTMLButtonElement>(null);
+  const modalRef = useRef<HTMLDivElement>(null);
+
+  // Mutable engine state (kept in refs for 0-React-rerender 60fps playback)
+  const paramsRef = useRef<ParamMap>({ ...BASE_PARAMS });
+  const keysRef = useRef<KeyframeMap>({});
+  const eventsRef = useRef<TimelineEvent[]>([]);
+  const nextIdRef = useRef<number>(1);
+  const tlRef = useRef({ t: 0, dur: 10, play: true, loop: true, step: false });
+
+  const modeRef = useRef<SourceMode>('demo');
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const srcDimRef = useRef({ w: 640, h: 480 });
+  const dirtyRef = useRef(1);
+  const animRef = useRef(true);
+  const bypassRef = useRef(false);
+  const eqRef = useRef(false);
+  const fcRef = useRef(0);
+  const xbusyRef = useRef(false);
+  const xstopRef = useRef(false);
+
+  // Offscreen direct-downscale canvas (avoids 1080p intermediate canvas allocation!)
+  const dsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dsCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const glCrtRef = useRef<WebGLCrtRenderer | null>(null);
+  const dspRef = useRef<SignalDsp>(new SignalDsp());
+  const audioRef = useRef<AudioEngine>(new AudioEngine());
+  const wasmRef = useRef<RustWasmAccelerator>(new RustWasmAccelerator());
+
+  // Direct DOM refs for instant slider & keyframe updates without React tree diffing
+  const inputRefs = useRef<Record<string, HTMLInputElement | HTMLSelectElement | null>>({});
+  const outputRefs = useRef<Record<string, HTMLOutputElement | null>>({});
+  const keyBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const objectUrlRef = useRef<string | null>(null);
+
+  // React state only for structural UI updates (events list, modal, export status, toggles)
+  const [, setUiRevision] = useState(0);
+  const [eventsList, setEventsList] = useState<TimelineEvent[]>([]);
+  const [markersVersion, setMarkersVersion] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [animOn, setAnimOn] = useState(true);
+  const [bypassOn, setBypassOn] = useState(false);
+  const [stepOn, setStepOn] = useState(false);
+  const [loopOn, setLoopOn] = useState(true);
+  const [eqOn, setEqOn] = useState(false);
+  const [muteOn, setMuteOn] = useState(false);
+  const [lenInput, setLenInput] = useState(10);
+  const [preVal, setPreVal] = useState('');
+  const [crtVal, setCrtVal] = useState('');
+  const [xq, setXq] = useState(1);
+  const [xfps, setXfps] = useState(30);
+
+  const [exporting, setExporting] = useState(false);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [statusText, setStatusText] = useState(
+    'Export renders faster than playback, then offers the finished file to save. You can also drop files onto the preview.'
+  );
+  const [exportResult, setExportResult] = useState<{ blob: Blob; ext: string } | null>(null);
+  const [modalContent, setModalContent] = useState<
+    | null
+    | { type: 'video'; url: string }
+    | { type: 'json'; text: string }
+  >(null);
+
+  /* ---- Keyframe helpers ---- */
+  const keyIdx = (k: string, t: number) => {
+    const a = keysRef.current[k];
+    return a ? a.findIndex((o) => Math.abs(o.t - t) < 0.06) : -1;
+  };
+  const hasKey = (k: string, t: number) => keyIdx(k, t) >= 0;
+
+  const setKey = (k: string, t: number, v: number) => {
+    const a = (keysRef.current[k] = keysRef.current[k] || []);
+    const i = keyIdx(k, t);
+    if (i >= 0) a[i].v = v;
+    else {
+      a.push({ t, v });
+      a.sort((x, y) => x.t - y.t);
+    }
+  };
+
+  const delKey = (k: string, t: number) => {
+    const i = keyIdx(k, t);
+    if (i >= 0) keysRef.current[k].splice(i, 1);
+    if (keysRef.current[k] && !keysRef.current[k].length) delete keysRef.current[k];
+  };
+
+  const evalParam = (k: string, t: number): number => {
+    const a = keysRef.current[k];
+    if (!a || a.length === 0) return paramsRef.current[k];
+    if (t <= a[0].t) return a[0].v;
+    const l = a[a.length - 1];
+    if (t >= l.t) return l.v;
+    for (let i = 1; i < a.length; i++) {
+      if (t <= a[i].t) {
+        const p = a[i - 1];
+        const q = a[i];
+        return tlRef.current.step ? p.v : p.v + ((q.v - p.v) * (t - p.t)) / (q.t - p.t);
+      }
+    }
+    return paramsRef.current[k];
+  };
+
+  const evalAll = (t: number): ParamMap => {
+    const A: ParamMap = { ...paramsRef.current };
+    const K = keysRef.current;
+    for (const k in K) A[k] = evalParam(k, t);
+    return A;
+  };
+
+  const updateKeyBtnClasses = () => {
+    const t = tlRef.current.t;
+    const K = keysRef.current;
+    for (const k in keyBtnRefs.current) {
+      const kb = keyBtnRefs.current[k];
+      if (!kb) continue;
+      kb.className = 'kb' + (hasKey(k, t) ? ' on' : K[k] ? ' h' : '');
+    }
+  };
+
+  const refreshKeys = () => {
+    updateKeyBtnClasses();
+    setMarkersVersion((v) => v + 1);
+  };
+
+  const fitPreview = () => {
+    const oc = canvasRef.current;
+    const vw = viewRef.current;
+    if (!oc || !vw || !oc.width || !oc.height) return;
+    const baseW = Math.min(vw.clientWidth, (vw.clientHeight * oc.width) / oc.height);
+    const w = Math.max(1, baseW * (paramsRef.current.zoom || 1));
+    if (Math.abs((parseFloat(oc.style.width) || 0) - w) > 1) {
+      oc.style.width = `${w}px`;
+    }
+  };
+
+  const seek = (t: number) => {
+    const tl = tlRef.current;
+    tl.t = Math.max(0, Math.min(tl.dur, t));
+    if (modeRef.current === 'video' && videoRef.current) {
+      videoRef.current.currentTime = tl.t;
+    }
+    if (scrubRef.current) scrubRef.current.value = String(tl.t);
+    if (timeTextRef.current) timeTextRef.current.textContent = tl.t.toFixed(2) + 's';
+    dirtyRef.current = 1;
+    updateKeyBtnClasses();
+  };
+
+  const applyParamValues = (patch: ParamMap) => {
+    Object.assign(paramsRef.current, patch);
+    for (const k in patch) {
+      const inp = inputRefs.current[k];
+      if (!inp) continue;
+      if (inp instanceof HTMLInputElement && inp.type === 'checkbox') {
+        inp.checked = !!patch[k];
+      } else {
+        inp.value = String(patch[k]);
+        const out = outputRefs.current[k];
+        if (out) out.textContent = String(patch[k]);
+      }
+    }
+    fitPreview();
+    dirtyRef.current = 1;
+  };
+
+  const setMode = (m: SourceMode, dur: number) => {
+    modeRef.current = m;
+    tlRef.current.dur = dur;
+    tlRef.current.t = 0;
+    dspRef.current.hasPrevSd = false;
+    if (scrubRef.current) {
+      scrubRef.current.max = String(dur);
+      scrubRef.current.value = '0';
+    }
+    refreshKeys();
+    dirtyRef.current = 1;
+  };
+
+  /* ---- Source capture directly at DW x DH (zero 1080p intermediate canvas!) ---- */
+  const setupSize = (A?: ParamMap) => {
+    const { w: W, h: H } = srcDimRef.current;
+    const cr = A ? Math.round(A.crop) : paramsRef.current.crop;
+    const dh = A ? A.dh : paramsRef.current.dh;
+    const ar = [W / H, 4 / 3, 1, 16 / 9, 3 / 4][cr] || W / H;
+    const h = Math.max(16, dh | 0);
+    const w = Math.max(16, Math.round(h * ar));
+    let cw = W;
+    let ch = W / ar;
+    if (ch > H) {
+      ch = H;
+      cw = H * ar;
+    }
+    const dsp = dspRef.current;
+    const ds = dsCanvasRef.current;
+    if (ds && (w !== dsp.dw || h !== dsp.dh || ds.width !== w || ds.height !== h)) {
+      ds.width = w;
+      ds.height = h;
+      dsp.resize(w, h);
+    }
+    return { cw, ch, W, H };
+  };
+
+  const drawDemoCard = (ctx: CanvasRenderingContext2D, W: number, H: number, t: number) => {
+    const c = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+    const bw = W / 7;
+    for (let i = 0; i < c.length; i++) {
+      ctx.fillStyle = c[i];
+      ctx.fillRect(i * bw, 0, bw + 1, H * 0.62);
+    }
+    const g = ctx.createLinearGradient(0, 0, W, 0);
+    g.addColorStop(0, '#000');
+    g.addColorStop(1, '#fff');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, H * 0.62, W, H * 0.12);
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, H * 0.74, W, H * 0.26);
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${(H * 0.1) | 0}px monospace`;
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    ctx.fillText('NTSC TEST CARD', W * 0.05, H * 0.9);
+    ctx.fillStyle = '#e22';
+    ctx.fillRect(W * 0.6 + Math.sin(t * 1.6) * W * 0.25, H * 0.78, H * 0.12, H * 0.12);
+  };
+
+  const drawOSD = (ctx: CanvasRenderingContext2D, t: number, A: ParamMap, DW: number, DH: number) => {
+    const col = OSD_COLORS[Math.round(A.osdCol) || 0] || OSD_COLORS[0];
+    const s = Math.max(10, (DH * 0.095) | 0);
+    ctx.font = `bold ${s}px monospace`;
+    ctx.lineWidth = Math.max(2, s * 0.16);
+    ctx.strokeStyle = '#000';
+    ctx.fillStyle = col;
+    if (A.osdOn > 0.5) {
+      const idx = Math.round(A.osd) || 0;
+      let tx = OSD_LABELS[idx] || 'PLAY';
+      if (idx === 5 && (Math.floor(t * 2) & 1) === 1) tx = 'REC  ';
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'left';
+      ctx.strokeText(tx, DW * 0.055, DH * 0.065);
+      ctx.fillText(tx, DW * 0.055, DH * 0.065);
+    }
+    const om = Math.round(A.osdMode) || 0;
+    if (om === 1 || om === 3) {
+      const tot = Math.max(0, Math.floor(t));
+      const hh = Math.floor(tot / 3600);
+      const mm = String(Math.floor((tot % 3600) / 60)).padStart(2, '0');
+      const ss2 = String(tot % 60).padStart(2, '0');
+      const cnt = `${hh}:${mm}:${ss2}`;
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'right';
+      ctx.strokeText(cnt, DW * 0.945, DH * 0.065);
+      ctx.fillText(cnt, DW * 0.945, DH * 0.065);
+    }
+    if (om === 2 || om === 3) {
+      const sec = Math.floor(t) % 60;
+      const min = (37 + Math.floor(t / 60)) % 60;
+      const ds2 = String(sec).padStart(2, '0');
+      const dm = String(min).padStart(2, '0');
+      const s2 = Math.max(9, (DH * 0.075) | 0);
+      ctx.font = `bold ${s2}px monospace`;
+      ctx.lineWidth = Math.max(2, s2 * 0.16);
+      ctx.textBaseline = 'bottom';
+      ctx.textAlign = 'left';
+      ctx.strokeText(`PM 09:${dm}:${ds2}`, DW * 0.055, DH * 0.93);
+      ctx.fillText(`PM 09:${dm}:${ds2}`, DW * 0.055, DH * 0.93);
+      ctx.textAlign = 'right';
+      ctx.strokeText('DEC 12 1994', DW * 0.945, DH * 0.93);
+      ctx.fillText('DEC 12 1994', DW * 0.945, DH * 0.93);
+    }
+    ctx.textAlign = 'left';
+  };
+
+  const produce = (t: number, A: ParamMap, S: number, sd0: number, frameIdx = 0) => {
+    const dsp = dspRef.current;
+    const ds = dsCanvasRef.current;
+    const dsx = dsCtxRef.current;
+    const crt = glCrtRef.current;
+    if (!ds || !dsx || !crt) return;
+
+    const byp = bypassRef.current;
+    dsp.setSeed(sd0);
+    const fz = !byp && paramsRef.current.glitchOn && A.stutter > 0 && dsp.rnd() < A.stutter * 0.4;
+    const { cw, ch, W, H } = setupSize(A);
+    const DW = dsp.dw;
+    const DH = dsp.dh;
+
+    if (!fz) {
+      dsx.imageSmoothingEnabled = (Math.round(A.samp) || 0) === 1;
+      const sx0 = (W - cw) * 0.5;
+      const sy0 = (H - ch) * 0.5;
+      if (modeRef.current === 'image' && imgRef.current) {
+        dsx.drawImage(imgRef.current, sx0, sy0, cw, ch, 0, 0, DW, DH);
+      } else if (modeRef.current === 'video' && videoRef.current) {
+        dsx.drawImage(videoRef.current, sx0, sy0, cw, ch, 0, 0, DW, DH);
+      } else {
+        // Draw test card directly scaled via transform into DW x DH (zero extra 640x480 canvas!)
+        dsx.save();
+        dsx.scale(DW / cw, DH / ch);
+        dsx.translate(-sx0, -sy0);
+        drawDemoCard(dsx, W, H, t);
+        dsx.restore();
+      }
+    }
+
+    if (byp) {
+      crt.render(ds, null, DW, DH, S, A, false, true);
+      return;
+    }
+
+    const glitchOn = !!paramsRef.current.glitchOn;
+    const ntscOn = !!paramsRef.current.ntscOn;
+    const crtOn = !!paramsRef.current.crtOn;
+
+    if (glitchOn) {
+      if (A.blue > 0) {
+        dsx.fillStyle = `rgba(4,20,185,${Math.min(1, Math.max(0, (A.blue - 0.3) / 0.4))})`;
+        dsx.fillRect(0, 0, DW, DH);
+      }
+      if (A.osdOn > 0.5 || (Math.round(A.osdMode) || 0) > 0) {
+        drawOSD(dsx, t, A, DW, DH);
+      }
+    }
+
+    const needSignal =
+      ntscOn || glitchOn || eventsRef.current.length > 0 || Math.round(A.interlace) > 0;
+
+    let processed: Uint8ClampedArray | HTMLCanvasElement;
+    if (needSignal) {
+      const sd = dsx.getImageData(0, 0, DW, DH).data;
+      const wasmOut = wasmRef.current.isReady()
+        ? wasmRef.current.process(
+            sd,
+            DW,
+            DH,
+            t,
+            frameIdx,
+            sd0,
+            A,
+            eventsRef.current,
+            ntscOn,
+            glitchOn
+          )
+        : null;
+      processed = wasmOut || dsp.process(sd, t, A, frameIdx, eventsRef.current, ntscOn, glitchOn);
+    } else {
+      // Zero CPU readback when NTSC/Glitch/Events/Interlace are all off!
+      processed = ds;
+    }
+
+    crt.render(processed, A.cmp > 0 ? ds : null, DW, DH, S, A, crtOn, false);
+  };
+
+  /* ---- Main animation & video-frame synced loop ---- */
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const ds = document.createElement('canvas');
+    ds.width = 320;
+    ds.height = 240;
+    dsCanvasRef.current = ds;
+    dsCtxRef.current = ds.getContext('2d', { willReadFrequently: true });
+    glCrtRef.current = new WebGLCrtRenderer(canvas);
+    dspRef.current.resize(320, 240);
+
+    // Try loading Rust WASM core asynchronously if compiled
+    wasmRef.current.init().catch(() => {});
+
+    const onResize = () => fitPreview();
+    window.addEventListener('resize', onResize);
+
+    // Sync video frame arrival flag via requestVideoFrameCallback so we don't stall on redundant 60Hz video copies
+    let hasNewVideoFrame = true;
+    let rvfcId = 0;
+    const vid = videoRef.current;
+    const scheduleRvfc = () => {
+      if (!vid || typeof vid.requestVideoFrameCallback !== 'function') return;
+      rvfcId = vid.requestVideoFrameCallback(() => {
+        hasNewVideoFrame = true;
+        scheduleRvfc();
+      });
+    };
+    scheduleRvfc();
+
+    let rafId = 0;
+    let last = 0;
+    let uic = 0;
+
+    const tick = (ts: number) => {
+      rafId = requestAnimationFrame(tick);
+      if (xbusyRef.current) return;
+      if (ts - last < 16) return;
+      const dt = Math.min(0.1, (ts - last) / 1000);
+      last = ts;
+
+      const tl = tlRef.current;
+      const mode = modeRef.current;
+      if (mode === 'video' && vid) {
+        tl.t = vid.currentTime;
+        tl.dur = vid.duration || tl.dur;
+        tl.play = !vid.paused;
+      } else if (tl.play) {
+        tl.t += dt;
+        if (tl.t >= tl.dur) {
+          if (tl.loop) tl.t = 0;
+          else {
+            tl.t = tl.dur;
+            tl.play = false;
+          }
+        }
+      }
+
+      if (playBtnRef.current) {
+        playBtnRef.current.textContent = tl.play ? '⏸' : '▶';
+      }
+
+      const A = evalAll(tl.t);
+      const fx = computeAudioFx(
+        tl.t,
+        A,
+        eventsRef.current,
+        evalParam,
+        !!paramsRef.current.audioOn,
+        bypassRef.current,
+        eqRef.current
+      );
+      if (vid) audioRef.current.tick(vid, mode, tl.t, dt, fx, xbusyRef.current);
+
+      const vidPlaying = mode === 'video' && vid && !vid.paused;
+      const shouldRender =
+        dirtyRef.current ||
+        animRef.current ||
+        (mode !== 'video' && tl.play) ||
+        (vidPlaying && (hasNewVideoFrame || !vid?.requestVideoFrameCallback));
+
+      if (!shouldRender) return;
+      dirtyRef.current = 0;
+      hasNewVideoFrame = false;
+
+      const t = tl.t;
+      if (!((uic++) & 3)) {
+        const K = keysRef.current;
+        for (const k in K) {
+          const inp = inputRefs.current[k];
+          if (inp && document.activeElement !== inp) {
+            inp.value = String(A[k]);
+            const out = outputRefs.current[k];
+            if (out) out.textContent = (+A[k]).toFixed(2);
+          }
+        }
+        if (scrubRef.current) {
+          scrubRef.current.max = String(tl.dur);
+          if (document.activeElement !== scrubRef.current) {
+            scrubRef.current.value = String(t);
+          }
+        }
+        if (timeTextRef.current) {
+          timeTextRef.current.textContent = t.toFixed(2) + 's';
+        }
+        updateKeyBtnClasses();
+      }
+
+      setupSize(A);
+      const fId = animRef.current ? ++fcRef.current : 0;
+      const scale = Math.max(2, Math.round((A.pq ? 960 : 640) / dspRef.current.dw));
+      produce(t, A, scale, fId * 7919 + 7, fId);
+      fitPreview();
+    };
+
+    setMode('demo', 10);
+    tlRef.current.play = true;
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (vid && rvfcId && typeof vid.cancelVideoFrameCallback === 'function') {
+        vid.cancelVideoFrameCallback(rvfcId);
+      }
+      window.removeEventListener('resize', onResize);
+      glCrtRef.current?.dispose();
+    };
+  }, []);
+
+  /* ---- Actions ---- */
+  const loadFile = async (f: File | undefined | null) => {
+    if (!f) return;
+    const vid = videoRef.current;
+    if (!vid) return;
+    audioRef.current.ensure(vid);
+    audioRef.current.stop();
+    audioRef.current.abuf = null;
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    const u = URL.createObjectURL(f);
+    objectUrlRef.current = u;
+
+    if (f.type.startsWith('video')) {
+      vid.muted = false;
+      vid.volume = 1;
+      vid.preservesPitch = false;
+      (vid as unknown as { mozPreservesPitch?: boolean }).mozPreservesPitch = false;
+      (vid as unknown as { webkitPreservesPitch?: boolean }).webkitPreservesPitch = false;
+      vid.src = u;
+      vid.loop = tlRef.current.loop;
+      vid.onseeked = () => {
+        dirtyRef.current = 1;
+      };
+      vid.onloadeddata = () => {
+        srcDimRef.current = { w: vid.videoWidth || 640, h: vid.videoHeight || 480 };
+        setMode('video', vid.duration || 10);
+        audioRef.current.ensure(vid);
+        vid
+          .play()
+          .then(() => {
+            tlRef.current.play = true;
+          })
+          .catch(() => {
+            setStatusText('Tap ▶ to start playback with sound.');
+          });
+      };
+      const decoded = await audioRef.current.decodeFile(f);
+      if (decoded) vid.muted = true;
+      else vid.muted = false;
+    } else if (f.type.startsWith('image')) {
+      const i = new Image();
+      i.onload = () => {
+        imgRef.current = i;
+        srcDimRef.current = { w: i.width, h: i.height };
+        setMode('image', Math.max(1, lenInput || 10));
+        tlRef.current.play = true;
+        URL.revokeObjectURL(u);
+        objectUrlRef.current = null;
+      };
+      i.src = u;
+    }
+  };
+
+  const addEvent = (type: EventType, start: number, len: number, overrides?: ParamMap) => {
+    const evs = eventsRef.current;
+    const nextN = Math.max(0, ...evs.filter((x) => x.type === type).map((x) => x.n)) + 1;
+    const id = nextIdRef.current++;
+    const e: TimelineEvent = { id, type, start, len, n: nextN };
+    evs.push(e);
+    Object.assign(paramsRef.current, createDefaultEventParams(type, id));
+    if (overrides) {
+      const q: ParamMap = {};
+      for (const k in overrides) q[`e${id}.${k}`] = overrides[k];
+      Object.assign(paramsRef.current, q);
+    }
+    setEventsList([...evs]);
+    refreshKeys();
+    dirtyRef.current = 1;
+    return e;
+  };
+
+  const delEvent = (id: number) => {
+    const evs = eventsRef.current;
+    const idx = evs.findIndex((x) => x.id === id);
+    if (idx >= 0) evs.splice(idx, 1);
+    const pf = `e${id}.`;
+    for (const k of Object.keys(paramsRef.current)) if (k.startsWith(pf)) delete paramsRef.current[k];
+    for (const k of Object.keys(keysRef.current)) if (k.startsWith(pf)) delete keysRef.current[k];
+    delete inputRefs.current[pf];
+    setEventsList([...evs]);
+    refreshKeys();
+    dirtyRef.current = 1;
+  };
+
+  const clearEvents = () => {
+    for (const e of [...eventsRef.current]) {
+      const pf = `e${e.id}.`;
+      for (const k of Object.keys(paramsRef.current)) if (k.startsWith(pf)) delete paramsRef.current[k];
+      for (const k of Object.keys(keysRef.current)) if (k.startsWith(pf)) delete keysRef.current[k];
+    }
+    eventsRef.current = [];
+    setEventsList([]);
+    refreshKeys();
+    dirtyRef.current = 1;
+  };
+
+  const loadReferencePack = () => {
+    clearEvents();
+    addEvent('track', 0, 0, {
+      pos: 0.12, th: 0.012, tn: 0.3, sh: 0.1, col: 0.8, bw: 0.3,
+      bend: 0.2, bendD: 0.2, bl: 0, stretch: 0.2, jump: 0.008, auto: 0,
+    });
+    addEvent('track', 0, 0, {
+      pos: 0.93, th: 0.01, tn: 0.3, sh: 0.08, col: 0.8, bw: 0.3,
+      bend: 0.2, bendD: 0, bl: 0, stretch: 0.2, auto: 0,
+    });
+    addEvent('track', 1, 3.6, {
+      pos: 0.8, th: 0.13, tn: 0.8, sh: 0.5, col: 0.5, bw: 0.6,
+      bl: 0.4, bend: 0.6, bendD: 0.4, wave: 1.5, jump: 0.015, stretch: 0.5, soft: 0.5, auto: -0.13,
+    });
+    addEvent('track', 4.6, 2.2, {
+      pos: 0.75, th: 0.012, tn: 0.5, sh: 0.2, col: 0.3, bw: 0.8,
+      bl: 0.1, bend: 0.3, bendD: 0.2, stretch: 0.3, auto: -0.3,
+    });
+    addEvent('vhold', 3, 1.4, {
+      off: 0, str: 0, wrap: 1, auto: 0.9, top: 0.05, bot: 0.03, tear: 0.4,
+    });
+    addEvent('hhold', 4, 1.2, { off: 0.12, str: 0.5, seam: 0.55, tint: 40 });
+    addEvent('hhold', 5.8, 0.5, { liq: 0.9, seam: 0, off: 0, str: 0, sw: 0 });
+    addEvent('scan', 6.4, 2.8, {
+      pos: 0.05, auto: 0.3, th: 0.012, len: 0.35, dir: 1, var: 0.6,
+      bw: 1, bright: 0.3, warp: 0.5, amp: 0.4, wave: 1.5,
+    });
+    addEvent('audio', 4, 2.4, { muf: 0.85, rate: 0.64, wob: 0.6, ramp: 0.7 });
+    applyParamValues({ over: 0.35, tear: 0.15, hueLink: 0.9, jit: 0.1 });
+    seek(0);
+    setUiRevision((v) => v + 1);
+  };
+
+  /* ---- Export (WebCodecs zero-copy GPU VideoFrame + fallback MediaRecorder) ---- */
+  const saveBlob = (blob: Blob, filename: string) => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  };
+
+  const handleSnapshot = () => {
+    const oc = canvasRef.current;
+    if (!oc) return;
+    oc.toBlob((blob) => {
+      if (!blob) return;
+      saveBlob(blob, `ntscrt-${Date.now()}.png`);
+      setStatusText('PNG snapshot downloaded.');
+    }, 'image/png');
+  };
+
+  const seekVideoTo = (vid: HTMLVideoElement, s: number) =>
+    new Promise<void>((res) => {
+      if (Math.abs(vid.currentTime - s) < 0.002) return res();
+      const f = () => {
+        vid.removeEventListener('seeked', f);
+        res();
+      };
+      vid.addEventListener('seeked', f);
+      vid.currentTime = s;
+      setTimeout(res, 2500);
+    });
+
+  const exportRT = async () => {
+    const oc = canvasRef.current;
+    const vid = videoRef.current;
+    if (!oc || !vid || typeof MediaRecorder === 'undefined') {
+      setStatusText('This browser cannot record video.');
+      return;
+    }
+    audioRef.current.ensure(vid);
+    const fps = xfps || 30;
+    const cs = oc.captureStream(fps);
+    const tr = [...cs.getVideoTracks()];
+    if (modeRef.current === 'video' && audioRef.current.dst) {
+      tr.push(...audioRef.current.dst.stream.getAudioTracks());
+    }
+    const mt = [
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=vp9,opus',
+      'video/webm',
+    ].find((t) => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(new MediaStream(tr), mt ? { mimeType: mt, videoBitsPerSecond: 6e6 } : {});
+    const ext = (rec.mimeType || mt || '').includes('mp4') ? 'mp4' : 'webm';
+    const ch: BlobPart[] = [];
+    setExporting(true);
+    setExportResult(null);
+    rec.ondataavailable = (e) => {
+      if (e.data.size) ch.push(e.data);
+    };
+    rec.onstop = () => {
+      vid.onended = null;
+      setExporting(false);
+      tlRef.current.loop = true;
+      setLoopOn(true);
+      vid.loop = true;
+      setExportResult({ blob: new Blob(ch, { type: `video/${ext}` }), ext });
+    };
+    xstopRef.current = false;
+    tlRef.current.loop = false;
+    setLoopOn(false);
+    vid.loop = false;
+    seek(0);
+    if (modeRef.current === 'video') {
+      await vid.play().catch(() => {});
+      vid.onended = () => {
+        try {
+          if (rec.state !== 'inactive') rec.stop();
+        } catch {
+          // ignore
+        }
+      };
+    } else {
+      tlRef.current.play = true;
+      setTimeout(() => {
+        try {
+          if (rec.state !== 'inactive') {
+            rec.stop();
+            tlRef.current.play = false;
+          }
+        } catch {
+          // ignore
+        }
+      }, tlRef.current.dur * 1000 + 150);
+    }
+    setStatusText('Recording in real time (no WebCodecs)…');
+    rec.start(250);
+  };
+
+  const handleExport = async () => {
+    if (xbusyRef.current) return;
+    if (typeof VideoEncoder === 'undefined') return exportRT();
+    const oc = canvasRef.current;
+    const vid = videoRef.current;
+    if (!oc || !vid) return;
+
+    xbusyRef.current = true;
+    xstopRef.current = false;
+    setExporting(true);
+    setExportResult(null);
+    vid.pause();
+    audioRef.current.stop();
+    tlRef.current.play = false;
+
+    try {
+      const fps = xfps || 30;
+      const PW = [640, 960, 1280][xq] || 960;
+      const hasA = modeRef.current === 'video' && !!audioRef.current.abuf;
+      const dur = tlRef.current.dur;
+      const N = Math.max(1, Math.floor(dur * fps));
+      const plan = Array.from({ length: N }, (_, i) => i / fps);
+
+      setupSize(evalAll(0));
+      const DW = dspRef.current.dw;
+      const DH = dspRef.current.dh;
+      const S = Math.max(1, Math.round(PW / DW));
+      const OW = DW * S;
+      const OH = DH * S;
+      const W2 = OW & ~1;
+      const H2 = OH & ~1;
+
+      const cd = await pickCodec(W2, H2, hasA, fps);
+      if (!cd) throw new Error('No supported video encoder here.');
+
+      const vch: EncodedChunk[] = [];
+      const ach: EncodedChunk[] = [];
+      let vdesc: Uint8Array | null = null;
+      let adesc: Uint8Array | null = null;
+      let encErr: Error | null = null;
+
+      const venc = new VideoEncoder({
+        output: (c, m) => {
+          const d = new Uint8Array(c.byteLength);
+          c.copyTo(d);
+          vch.push({
+            ts: c.timestamp,
+            dur: c.duration || Math.round(1e6 / fps),
+            key: c.type === 'key',
+            data: d,
+          });
+          if (!vdesc && m?.decoderConfig?.description) vdesc = copyBuf(m.decoderConfig.description);
+        },
+        error: (e) => {
+          encErr = e;
+        },
+      });
+      const vcfg: VideoEncoderConfig = {
+        codec: cd.c,
+        width: W2,
+        height: H2,
+        bitrate: [3e6, 6e6, 10e6][xq] * (fps > 35 ? 1.35 : 1),
+        framerate: fps,
+      };
+      if (cd.c.startsWith('avc')) (vcfg as VideoEncoderConfig & { avc?: { format: string } }).avc = { format: 'avc' };
+      venc.configure(vcfg);
+
+      // If WebGL2 canvas matches W2xH2, VideoFrame reads GPU surface directly with zero 2D blit!
+      const needCrop = oc.width !== W2 || oc.height !== H2;
+      const xc = needCrop ? document.createElement('canvas') : null;
+      const xcx = xc ? xc.getContext('2d') : null;
+      if (xc) {
+        xc.width = W2;
+        xc.height = H2;
+      }
+
+      const t0 = performance.now();
+      let i = 0;
+      dspRef.current.hasPrevSd = false;
+
+      const emit = async () => {
+        let vfSource: HTMLCanvasElement = oc;
+        if (xc && xcx) {
+          xcx.drawImage(oc, 0, 0, W2, H2);
+          vfSource = xc;
+        }
+        const vf = new VideoFrame(vfSource, {
+          timestamp: Math.round((i * 1e6) / fps),
+          duration: Math.round(1e6 / fps),
+        });
+        venc.encode(vf, { keyFrame: i % (fps * 2) === 0 });
+        vf.close();
+        i++;
+        while (venc.encodeQueueSize > 8) await sleep(2);
+      };
+
+      const report = async () => {
+        const el = (performance.now() - t0) / 1000;
+        const r = i / Math.max(0.1, el);
+        const pct = (i / N) * (hasA ? 0.9 : 1);
+        setProgress(pct);
+        setStatusText(
+          `Rendering ${Math.round((i / N) * 100)}% · ${r.toFixed(1)} fps · ~${Math.max(0, Math.round((N - i) / r))}s left`
+        );
+        await sleep(0);
+      };
+
+      const playing = modeRef.current === 'video' && typeof vid.requestVideoFrameCallback === 'function';
+      if (playing) {
+        vid.muted = true;
+        vid.loop = false;
+        await seekVideoTo(vid, 0);
+        let rate = 2.0;
+        let dups = 0;
+        let seen = 0;
+        vid.playbackRate = rate;
+        await vid.play();
+        const nf = () =>
+          new Promise<VideoFrameCallbackMetadata | null>((r) => {
+            const to = setTimeout(() => r(null), 2500);
+            vid.requestVideoFrameCallback((_a, m) => {
+              clearTimeout(to);
+              r(m);
+            });
+          });
+        while (i < N && !xstopRef.current && !encErr) {
+          const m = await nf();
+          if (!m) break;
+          const mt = m.mediaTime;
+          if (mt + 0.5 / fps < i / fps) continue;
+          let first = true;
+          let cnt = 0;
+          while (i < N && i / fps <= mt + 0.5 / fps) {
+            if (first) {
+              produce(i / fps, evalAll(i / fps), S, (i + 1) * 7919 + 7, i);
+              first = false;
+            }
+            cnt++;
+            await emit();
+          }
+          seen++;
+          if (cnt > 1) dups += cnt - 1;
+          if (seen % 15 === 0) {
+            if (dups > 2) rate = Math.max(0.5, rate * 0.85);
+            else if (!dups && rate < 4) rate = Math.min(4, rate * 1.2);
+            vid.playbackRate = rate;
+            dups = 0;
+          }
+          if (i % 10 === 0) await report();
+        }
+        vid.pause();
+        vid.playbackRate = 1;
+        vid.muted = !!audioRef.current.abuf;
+      }
+
+      for (; i < N && !xstopRef.current && !encErr; ) {
+        const s = plan[i];
+        if (modeRef.current === 'video') await seekVideoTo(vid, s);
+        produce(s, evalAll(s), S, (i + 1) * 7919 + 7, i);
+        await emit();
+        if (i % 8 === 0) await report();
+      }
+
+      if (xstopRef.current) {
+        venc.close();
+        throw new Error('Stopped.');
+      }
+      await venc.flush();
+      if (encErr) throw encErr;
+
+      if (hasA) {
+        setProgress(0.92);
+        setStatusText('Rendering audio…');
+        const ab = await audioRef.current.renderOffline(plan, fps, (t) => {
+          const A = evalAll(t);
+          return computeAudioFx(
+            t,
+            A,
+            eventsRef.current,
+            evalParam,
+            !!paramsRef.current.audioOn,
+            bypassRef.current,
+            eqRef.current
+          );
+        });
+        const aenc = new AudioEncoder({
+          output: (c, m) => {
+            const d = new Uint8Array(c.byteLength);
+            c.copyTo(d);
+            ach.push({ ts: c.timestamp, dur: c.duration || 21333, key: true, data: d });
+            if (!adesc && m?.decoderConfig?.description) adesc = copyBuf(m.decoderConfig.description);
+          },
+          error: (e) => {
+            encErr = e;
+          },
+        });
+        aenc.configure({ codec: cd.ac, sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 });
+        const L = ab.getChannelData(0);
+        const R = ab.numberOfChannels > 1 ? ab.getChannelData(1) : L;
+        for (let p = 0; p < ab.length; p += 4800) {
+          const nn = Math.min(4800, ab.length - p);
+          const d = new Float32Array(nn * 2);
+          d.set(L.subarray(p, p + nn), 0);
+          d.set(R.subarray(p, p + nn), nn);
+          const ad = new AudioData({
+            format: 'f32-planar',
+            sampleRate: 48000,
+            numberOfFrames: nn,
+            numberOfChannels: 2,
+            timestamp: Math.round((p / 48000) * 1e6),
+            data: d,
+          });
+          aenc.encode(ad);
+          ad.close();
+          while (aenc.encodeQueueSize > 20) await sleep(2);
+        }
+        await aenc.flush();
+        if (encErr) throw encErr;
+      }
+
+      setProgress(0.98);
+      setStatusText('Packaging file…');
+      await sleep(10);
+      const bytes =
+        cd.f === 'mp4'
+          ? muxMP4({ w: W2, h: H2, vch, vdesc, ach, adesc, sr: 48000 })
+          : muxWebM({ w: W2, h: H2, vc: cd.c, vch, ach, dur: N / fps });
+      const blobBytes = new Uint8Array(bytes.byteLength);
+      blobBytes.set(bytes);
+      const blob = new Blob([blobBytes], { type: `video/${cd.f}` });
+      setProgress(null);
+      setExportResult({ blob, ext: cd.f });
+    } catch (e) {
+      setProgress(null);
+      setStatusText(`Export problem: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      xbusyRef.current = false;
+      setExporting(false);
+      if (vid) vid.loop = tlRef.current.loop;
+      dirtyRef.current = 1;
+    }
+  };
+
+  /* ---- Render slider / select row ---- */
+  const renderControlRow = (it: ControlDef, keyframable: 0 | 1, pf: string) => {
+    const k = pf + it[0];
+    const label = it[1];
+    if (Array.isArray(it[2])) {
+      const options = it[2];
+      const defVal = it[3] as number;
+      const curVal = paramsRef.current[k] ?? defVal;
+      return (
+        <div className="c" key={k}>
+          <span>{label}</span>
+          <select
+            ref={(el) => {
+              inputRefs.current[k] = el;
+            }}
+            defaultValue={curVal}
+            onChange={(e) => {
+              paramsRef.current[k] = +e.target.value;
+              dirtyRef.current = 1;
+            }}
+          >
+            {options.map((opt, idx) => (
+              <option key={opt} value={idx}>
+                {opt}
+              </option>
+            ))}
+          </select>
+        </div>
+      );
+    }
+
+    const [, , min, max, step, defVal] = it as RangeControlDef;
+    const curVal = paramsRef.current[k] ?? defVal;
+    return (
+      <div className="c" key={k}>
+        <span>{label}</span>
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          defaultValue={curVal}
+          ref={(el) => {
+            inputRefs.current[k] = el;
+          }}
+          onInput={(e) => {
+            const v = +(e.target as HTMLInputElement).value;
+            paramsRef.current[k] = v;
+            const out = outputRefs.current[k];
+            if (out) out.textContent = String(v);
+            dirtyRef.current = 1;
+            if (k === 'zoom') fitPreview();
+            if (keysRef.current[k]) {
+              setKey(k, tlRef.current.t, v);
+              refreshKeys();
+            }
+          }}
+          onDoubleClick={(e) => {
+            const el = e.target as HTMLInputElement;
+            el.value = String(defVal);
+            paramsRef.current[k] = defVal;
+            const out = outputRefs.current[k];
+            if (out) out.textContent = String(defVal);
+            dirtyRef.current = 1;
+            if (k === 'zoom') fitPreview();
+            if (keysRef.current[k]) {
+              setKey(k, tlRef.current.t, defVal);
+              refreshKeys();
+            }
+          }}
+        />
+        <output
+          ref={(el) => {
+            outputRefs.current[k] = el;
+          }}
+        >
+          {curVal}
+        </output>
+        {keyframable ? (
+          <button
+            type="button"
+            className="kb"
+            title="Toggle keyframe"
+            ref={(el) => {
+              keyBtnRefs.current[k] = el;
+            }}
+            onClick={() => {
+              const inp = inputRefs.current[k];
+              const v = inp ? +inp.value : paramsRef.current[k];
+              if (hasKey(k, tlRef.current.t)) delKey(k, tlRef.current.t);
+              else setKey(k, tlRef.current.t, v);
+              refreshKeys();
+              dirtyRef.current = 1;
+            }}
+          >
+            ◆
+          </button>
+        ) : (
+          <i />
+        )}
+      </div>
+    );
+  };
+
+  // Compute timeline keyframe timestamps for markers strip
+  const keyTimestamps = (() => {
+    void markersVersion;
+    const set = new Set<number>();
+    for (const k in keysRef.current) {
+      for (const o of keysRef.current[k]) set.add(o.t);
+    }
+    return [...set];
+  })();
+
+  const tlDur = tlRef.current.dur || 10;
+
+  return (
+    <>
+      <div className="top">
+        <div
+          className={`view${dragOver ? ' drag' : ''}`}
+          id="vw"
+          ref={viewRef}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+          }}
+        >
+          <canvas id="o" ref={canvasRef} />
+        </div>
+        <div className="tl">
+          <button
+            type="button"
+            id="pl"
+            ref={playBtnRef}
+            onClick={() => {
+              const vid = videoRef.current;
+              if (vid) audioRef.current.ensure(vid);
+              if (modeRef.current === 'video' && vid) {
+                if (vid.paused) vid.play().catch(() => {});
+                else vid.pause();
+                tlRef.current.play = !vid.paused;
+              } else {
+                tlRef.current.play = !tlRef.current.play;
+              }
+              dirtyRef.current = 1;
+            }}
+          >
+            ▶
+          </button>
+          <input
+            type="range"
+            id="sc"
+            ref={scrubRef}
+            min={0}
+            max={10}
+            step={0.01}
+            defaultValue={0}
+            onInput={(e) => seek(+(e.target as HTMLInputElement).value)}
+          />
+          <span id="tt" ref={timeTextRef} className="tl-time">
+            0.00s
+          </span>
+          <div className="mk" id="mk">
+            {eventsList.map((e) => {
+              const leftPct = (e.start / tlDur) * 100;
+              const widthPct = Math.max(
+                0.8,
+                ((e.len > 0 ? e.len : Math.max(0, tlDur - e.start)) / tlDur) * 100
+              );
+              return (
+                <b
+                  key={`bar-${e.id}`}
+                  style={{
+                    left: `${leftPct}%`,
+                    width: `${widthPct}%`,
+                    background: EC[e.type],
+                  }}
+                />
+              );
+            })}
+            {keyTimestamps.map((t) => (
+              <i
+                key={`kf-${t}`}
+                style={{ left: `${(t / tlDur) * 100}%` }}
+                onClick={() => seek(t)}
+              >
+                ◆
+              </i>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <main>
+        <div className="bar">
+          <label className="b">
+            Open image / video
+            <input
+              id="f"
+              type="file"
+              accept="image/*,video/*"
+              onChange={(e) => loadFile(e.target.files?.[0])}
+            />
+          </label>
+          <button
+            type="button"
+            id="demo"
+            onClick={() => {
+              videoRef.current?.pause();
+              audioRef.current.stop();
+              audioRef.current.abuf = null;
+              srcDimRef.current = { w: 640, h: 480 };
+              setMode('demo', Math.max(1, lenInput || 10));
+              tlRef.current.play = true;
+            }}
+          >
+            Test card
+          </button>
+          <button
+            type="button"
+            id="anim"
+            className={animOn ? 'on' : ''}
+            onClick={() => {
+              const next = !animOn;
+              animRef.current = next;
+              setAnimOn(next);
+              dirtyRef.current = 1;
+            }}
+          >
+            Live noise
+          </button>
+          <button
+            type="button"
+            id="byp"
+            className={bypassOn ? 'on' : ''}
+            onClick={() => {
+              const next = !bypassOn;
+              bypassRef.current = next;
+              setBypassOn(next);
+              dirtyRef.current = 1;
+            }}
+          >
+            Bypass
+          </button>
+          <button type="button" id="snap" onClick={handleSnapshot}>
+            📷 PNG
+          </button>
+          <button
+            type="button"
+            id="thm"
+            title="Toggle theme"
+            onClick={() => {
+              const r = document.documentElement;
+              const cur =
+                r.dataset.theme || (matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light');
+              r.dataset.theme = cur === 'dark' ? 'light' : 'dark';
+            }}
+          >
+            ◐
+          </button>
+        </div>
+
+        <div className="bar">
+          <button
+            type="button"
+            id="ex"
+            className="on"
+            disabled={exporting}
+            onClick={handleExport}
+          >
+            ⬇ Export video
+          </button>
+          <select id="xq" value={xq} onChange={(e) => setXq(+e.target.value)}>
+            <option value={0}>640 wide</option>
+            <option value={1}>960 wide</option>
+            <option value={2}>1280 wide</option>
+          </select>
+          <select id="xfps" value={xfps} onChange={(e) => setXfps(+e.target.value)}>
+            <option value={24}>24 fps</option>
+            <option value={30}>30 fps</option>
+            <option value={60}>60 fps</option>
+          </select>
+          {exporting && (
+            <button
+              type="button"
+              id="xs"
+              onClick={() => {
+                xstopRef.current = true;
+              }}
+            >
+              Stop
+            </button>
+          )}
+        </div>
+
+        {progress !== null && <progress id="pg" value={progress} max={1} />}
+        <div id="st">
+          {exportResult ? (
+            <>
+              <button
+                type="button"
+                className="on"
+                onClick={() => {
+                  saveBlob(exportResult.blob, `ntscrt-${Date.now()}.${exportResult.ext}`);
+                  setStatusText('Downloaded.');
+                  setExportResult(null);
+                }}
+              >
+                Save video (.{exportResult.ext}, {(exportResult.blob.size / 1048576).toFixed(1)} MB)
+              </button>{' '}
+              <button
+                type="button"
+                onClick={() =>
+                  setModalContent({ type: 'video', url: URL.createObjectURL(exportResult.blob) })
+                }
+              >
+                Preview
+              </button>
+            </>
+          ) : (
+            statusText
+          )}
+        </div>
+
+        <div className="bar">
+          <button
+            type="button"
+            id="step"
+            className={stepOn ? 'on' : ''}
+            onClick={() => {
+              const next = !stepOn;
+              tlRef.current.step = next;
+              setStepOn(next);
+              dirtyRef.current = 1;
+            }}
+          >
+            Step keys
+          </button>
+          <button
+            type="button"
+            id="lp"
+            className={loopOn ? 'on' : ''}
+            onClick={() => {
+              const next = !loopOn;
+              tlRef.current.loop = next;
+              setLoopOn(next);
+              if (videoRef.current) videoRef.current.loop = next;
+            }}
+          >
+            Loop
+          </button>
+          <button
+            type="button"
+            id="kc"
+            onClick={() => {
+              keysRef.current = {};
+              refreshKeys();
+            }}
+          >
+            Clear keys
+          </button>
+          <span className="len-wrap">
+            Length s{' '}
+            <input
+              type="number"
+              id="len"
+              value={lenInput}
+              min={1}
+              max={600}
+              onChange={(e) => {
+                const v = Math.max(1, +e.target.value || 10);
+                setLenInput(v);
+                if (modeRef.current !== 'video') {
+                  tlRef.current.dur = v;
+                  if (scrubRef.current) scrubRef.current.max = String(v);
+                  refreshKeys();
+                }
+              }}
+            />
+          </span>
+        </div>
+
+        <div className="bar">
+          <button
+            type="button"
+            id="eq"
+            className={eqOn ? 'on' : ''}
+            onClick={() => {
+              if (videoRef.current) audioRef.current.ensure(videoRef.current);
+              const next = !eqOn;
+              eqRef.current = next;
+              setEqOn(next);
+            }}
+          >
+            Extra muffle
+          </button>
+          <button
+            type="button"
+            id="mu"
+            className={muteOn ? 'on' : ''}
+            onClick={() => {
+              if (videoRef.current) audioRef.current.ensure(videoRef.current);
+              const next = !muteOn;
+              audioRef.current.setMuted(next);
+              setMuteOn(next);
+            }}
+          >
+            Mute
+          </button>
+          <select
+            id="pre"
+            value={preVal}
+            onChange={(e) => {
+              const name = e.target.value;
+              setPreVal(name);
+              if (!name) return;
+              applyParamValues({ ...BASE_PARAMS, ...LOOKS[name] });
+            }}
+          >
+            <option value="">Look preset…</option>
+            {Object.keys(LOOKS).map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+          <select
+            id="crtp"
+            value={crtVal}
+            onChange={(e) => {
+              const name = e.target.value;
+              setCrtVal(name);
+              if (!name) return;
+              applyParamValues(CRTS[name]);
+            }}
+          >
+            <option value="">CRT shader…</option>
+            {Object.keys(CRTS).map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            id="look"
+            onClick={() =>
+              setModalContent({
+                type: 'json',
+                text: JSON.stringify({
+                  P: paramsRef.current,
+                  K: keysRef.current,
+                  EVS: eventsRef.current,
+                  nid: nextIdRef.current,
+                }),
+              })
+            }
+          >
+            Look JSON
+          </button>
+          <button
+            type="button"
+            id="rst"
+            onClick={() => {
+              clearEvents();
+              keysRef.current = {};
+              applyParamValues({ ...BASE_PARAMS });
+              setPreVal('');
+              setCrtVal('');
+              refreshKeys();
+            }}
+          >
+            Reset
+          </button>
+        </div>
+
+        <div className="bar" id="evb">
+          {(['track', 'scan', 'vhold', 'hhold', 'audio'] as EventType[]).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => addEvent(t, +tlRef.current.t.toFixed(2), DLEN[t])}
+            >
+              {t === 'track'
+                ? '＋ Tracking line'
+                : t === 'scan'
+                ? '＋ Scan line'
+                : t === 'vhold'
+                ? '＋ V-hold roll'
+                : t === 'hhold'
+                ? '＋ H-hold'
+                : '＋ Audio glitch'}
+            </button>
+          ))}
+          <button type="button" id="pack" onClick={loadReferencePack}>
+            Reference pack
+          </button>
+        </div>
+
+        <div id="evs">
+          {eventsList.map((ev) => (
+            <details open key={ev.id} id={`ev${ev.id}`}>
+              <summary>
+                <span style={{ color: EC[ev.type] }}>●</span> {EV[ev.type][0]} {ev.n}
+                <button
+                  type="button"
+                  className="x"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={(x) => {
+                    x.preventDefault();
+                    delEvent(ev.id);
+                  }}
+                >
+                  ✕
+                </button>
+              </summary>
+              <div className="bar">
+                <small>Start s</small>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={0}
+                  value={ev.start}
+                  onChange={(e) => {
+                    ev.start = +e.target.value || 0;
+                    setEventsList([...eventsRef.current]);
+                    refreshKeys();
+                    dirtyRef.current = 1;
+                  }}
+                />
+                <small>Length s (0 = to end)</small>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={0}
+                  value={ev.len}
+                  onChange={(e) => {
+                    ev.len = +e.target.value || 0;
+                    setEventsList([...eventsRef.current]);
+                    refreshKeys();
+                    dirtyRef.current = 1;
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    ev.start = +tlRef.current.t.toFixed(2);
+                    setEventsList([...eventsRef.current]);
+                    refreshKeys();
+                    dirtyRef.current = 1;
+                  }}
+                >
+                  @ playhead
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    EV[ev.type][1].forEach((it) => {
+                      const k = `e${ev.id}.${it[0]}`;
+                      if (!Array.isArray(it[2])) {
+                        const inp = inputRefs.current[k];
+                        setKey(k, tlRef.current.t, inp ? +inp.value : paramsRef.current[k]);
+                      }
+                    });
+                    refreshKeys();
+                  }}
+                >
+                  ◆ key all
+                </button>
+              </div>
+              {EV[ev.type][1].map((it) => renderControlRow(it, 1, `e${ev.id}.`))}
+            </details>
+          ))}
+        </div>
+
+        <div id="side">
+          {SEC.map(([title, kz, fl, items], si) => (
+            <details key={title} open={si === 1 || si === 3 || si === 5}>
+              <summary>
+                {title}
+                {fl && (
+                  <input
+                    type="checkbox"
+                    defaultChecked={true}
+                    ref={(el) => {
+                      inputRefs.current[fl] = el;
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      paramsRef.current[fl] = e.target.checked ? 1 : 0;
+                      dirtyRef.current = 1;
+                    }}
+                  />
+                )}
+              </summary>
+              {items.map((it) => renderControlRow(it, kz, ''))}
+            </details>
+          ))}
+        </div>
+
+        <small>
+          Pipeline: crop → downscale → NTSC/VHS (composite Y/C + tape) → glitch events → CRT (mask +
+          halation + glass). Tap ◆ beside any slider to key it at the playhead.
+        </small>
+      </main>
+
+      <div
+        className={`m${modalContent ? ' open' : ''}`}
+        id="m"
+        ref={modalRef}
+        onClick={(e) => {
+          if (e.target === modalRef.current) setModalContent(null);
+        }}
+      >
+        <div id="mb">
+          {modalContent?.type === 'video' && <video controls playsInline src={modalContent.url} />}
+          {modalContent?.type === 'json' && (
+            <>
+              <b>Look JSON</b> <small>(settings, events and keys)</small>
+              <textarea
+                id="t"
+                value={modalContent.text}
+                onChange={(e) => setModalContent({ type: 'json', text: e.target.value })}
+              />
+              <p>
+                <button
+                  type="button"
+                  id="ap"
+                  onClick={() => {
+                    try {
+                      const j = JSON.parse(modalContent.text) as {
+                        P?: ParamMap;
+                        K?: KeyframeMap;
+                        EVS?: TimelineEvent[];
+                        nid?: number;
+                      };
+                      clearEvents();
+                      const importedEvs = j.EVS || [];
+                      eventsRef.current = importedEvs;
+                      nextIdRef.current = Math.max(
+                        nextIdRef.current,
+                        ...importedEvs.map((e) => e.id + 1),
+                        j.nid || 1
+                      );
+                      setEventsList([...importedEvs]);
+                      applyParamValues({ ...BASE_PARAMS, ...(j.P || {}) });
+                      keysRef.current = j.K || {};
+                      refreshKeys();
+                      setModalContent(null);
+                    } catch {
+                      setModalContent({ type: 'json', text: 'Invalid JSON' });
+                    }
+                  }}
+                >
+                  Apply
+                </button>{' '}
+                <button
+                  type="button"
+                  id="cp"
+                  onClick={() => {
+                    try {
+                      navigator.clipboard.writeText(modalContent.text);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  Copy
+                </button>
+              </p>
+            </>
+          )}
+          {modalContent && (
+            <p>
+              <button type="button" id="x" onClick={() => setModalContent(null)}>
+                Close
+              </button>
+            </p>
+          )}
+        </div>
+      </div>
+
+      <video id="v" ref={videoRef} playsInline loop className="hidden-video" />
+    </>
+  );
+}
