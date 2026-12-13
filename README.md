@@ -1,9 +1,11 @@
 # NTSCRT Studio — Real-Time NTSC, VHS & Vintage CRT Analog Signal Simulator
 
 [![GitHub Actions Build Status](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml/badge.svg)](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml)
-![GitHub Release](https://img.shields.io/github/v/release/PabloEmir/ntscrt)
-[![Rust + WASM SIMD](https://img.shields.io/badge/Rust-WASM%20SIMD-orange)](https://github.com/PabloEmir/ntscrt)
+[![GitHub Release](https://img.shields.io/github/v/release/PabloEmir/ntscrt?style=flat)](https://github.com/PabloEmir/ntscrt/releases)
+[![Rust + WASM SIMD](https://img.shields.io/badge/Rust-WASM%20SIMD-orange?logo=rust&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://github.com/PabloEmir/ntscrt)
+[![HTML5](https://img.shields.io/badge/HTML5-E34F26?logo=html5&logoColor=white)](https://github.com/PabloEmir/ntscrt)
+[![CSS3](https://img.shields.io/badge/CSS3-1572B6?logo=css3&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 
 **NTSCRT Studio** is a real-time **NTSC simulator**, **VHS effect** processor, **CRT shader** studio, and **analog TV filter** for video and images. It recreates composite artifacts, VHS tape distortion, RF noise, scanlines, phosphor glow, halation, CRT curvature, and sync instability in Rust and WebGL2.
