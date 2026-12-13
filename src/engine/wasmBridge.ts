@@ -20,17 +20,17 @@ export interface RustWasmModule {
 let loadedWasm: RustWasmModule | null = null;
 let loadAttempted = false;
 
-const wasmModules = import.meta.glob('/public/wasm/ntscrt_core.js');
+const wasmModules = import.meta.glob('/src/wasm/ntscrt_core.js');
 
 /**
- * Loads the compiled Rust/WASM `ntscrt_core` module if present in `/public/wasm/ntscrt_core.js`.
+ * Loads the compiled Rust/WASM `ntscrt_core` module if present in `/src/wasm/ntscrt_core.js`.
  * Falls back transparently to the pooled TypeScript + WebGL2 engine when WASM hasn't been compiled locally.
  */
 export async function tryLoadRustWasm(): Promise<RustWasmModule | null> {
   if (loadAttempted) return loadedWasm;
   loadAttempted = true;
   try {
-    const loader = wasmModules['/public/wasm/ntscrt_core.js'];
+    const loader = wasmModules['/src/wasm/ntscrt_core.js'];
     if (!loader) return null;
     const mod = (await loader()) as RustWasmModule & {
       default?: () => Promise<unknown>;

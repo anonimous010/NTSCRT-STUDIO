@@ -36,12 +36,12 @@ jobs:
 
       - name: Build Rust WASM core (SIMD)
         run: |
-          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
-          rm -f public/wasm/.gitignore
+          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../src/wasm -- --features wasm
+          rm -f src/wasm/.gitignore
 
       - name: Install Node dependencies & build web
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run lint
           npm run build
 
@@ -91,11 +91,11 @@ jobs:
       - name: Install wasm-pack & compile Rust WASM module
         run: |
           cargo install wasm-pack --locked
-          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
-          rm -f public/wasm/.gitignore
+          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../src/wasm -- --features wasm
+          rm -f src/wasm/.gitignore
 
       - name: Install Node dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Build Tauri Desktop Bundle (.exe / .AppImage)
         uses: tauri-apps/tauri-action@v0
