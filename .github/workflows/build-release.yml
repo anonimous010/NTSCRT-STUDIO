@@ -21,7 +21,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,11 +37,13 @@ jobs:
       - name: Build Rust WASM core (SIMD)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-        run: wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
+        run: |
+          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
+          rm -f public/wasm/.gitignore
 
       - name: Install Node dependencies & build web
         run: |
-          npm ci
+          npm install
           npm run lint
           npm run build
 
@@ -67,7 +68,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,9 +94,10 @@ jobs:
         run: |
           cargo install wasm-pack --locked
           wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
+          rm -f public/wasm/.gitignore
 
       - name: Install Node dependencies
-        run: npm ci
+        run: npm install
 
       - name: Build Tauri Desktop Bundle (.exe / .AppImage)
         uses: tauri-apps/tauri-action@v0

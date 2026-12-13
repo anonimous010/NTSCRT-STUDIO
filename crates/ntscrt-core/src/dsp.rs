@@ -835,9 +835,11 @@ impl SignalProcessor {
                     self.mk_noise(w, per, 1.0 + a.tna * 14.0, 0.0);
                     let tw = a.tni * band_w;
                     for x in 0..w {
+                        let ri = (self.rnd() - 0.5) * tw * 80.0;
+                        let rq = (self.rnd() - 0.5) * tw * 80.0;
                         self.y_line[x] += self.n2[x] * tw * 130.0;
-                        self.i_line[x] += (self.rnd() - 0.5) * tw * 80.0;
-                        self.q_line[x] += (self.rnd() - 0.5) * tw * 80.0;
+                        self.i_line[x] += ri;
+                        self.q_line[x] += rq;
                     }
                     let sp = a.tns * 0.05 * band_w;
                     let mut x = 0;
@@ -863,9 +865,11 @@ impl SignalProcessor {
                 let sw = a.hss * d;
                 self.mk_noise(w, per, 1.0 + a.hsa * 14.0, 0.0);
                 for x in 0..w {
+                    let ri = (self.rnd() - 0.5) * sw * 50.0;
+                    let rq = (self.rnd() - 0.5) * sw * 50.0;
                     self.y_line[x] += self.n2[x] * sw * 110.0;
-                    self.i_line[x] += (self.rnd() - 0.5) * sw * 50.0;
-                    self.q_line[x] += (self.rnd() - 0.5) * sw * 50.0;
+                    self.i_line[x] += ri;
+                    self.q_line[x] += rq;
                 }
                 let sp = sw * 0.05;
                 let mut x = 0;
@@ -1054,7 +1058,8 @@ impl SignalProcessor {
             if glitch_on && sig < 0.4 {
                 let sc = (0.4 - sig) * 220.0;
                 for x in 0..w {
-                    self.y_line[x] += (self.rnd() - 0.5) * sc;
+                    let r = (self.rnd() - 0.5) * sc;
+                    self.y_line[x] += r;
                 }
             }
 
