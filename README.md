@@ -1,7 +1,7 @@
 # NTSCRT Studio — Real-Time NTSC, VHS & Vintage CRT Analog Signal Simulator
 
 [![GitHub Actions Build Status](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml/badge.svg)](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml)
-[![Latest Release](https://img.shields.io/github/v/release/PabloEmir/ntscrt?include_prereleases=true&display_name=tag)](https://github.com/PabloEmir/ntscrt/releases)
+![GitHub Release](https://img.shields.io/github/v/release/PabloEmir/ntscrt)
 [![Rust + WASM SIMD](https://img.shields.io/badge/Rust-WASM%20SIMD-orange)](https://github.com/PabloEmir/ntscrt)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://github.com/PabloEmir/ntscrt)
