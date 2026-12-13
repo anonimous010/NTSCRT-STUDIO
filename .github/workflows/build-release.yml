@@ -35,8 +35,6 @@ jobs:
         run: cargo install wasm-pack --locked
 
       - name: Build Rust WASM core (SIMD)
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128"
         run: |
           wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
           rm -f public/wasm/.gitignore
@@ -56,9 +54,11 @@ jobs:
         include:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
+            bundles: nsis
             artifact_name: ntscrt-windows-exe
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
             artifact_name: ntscrt-linux-appimage
 
     runs-on: ${{ matrix.platform }}
@@ -89,8 +89,6 @@ jobs:
             libayatana-appindicator3-dev
 
       - name: Install wasm-pack & compile Rust WASM module
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128"
         run: |
           cargo install wasm-pack --locked
           wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../public/wasm -- --features wasm
@@ -104,9 +102,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
           projectPath: .
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect standalone Windows .exe
         if: matrix.platform == 'windows-latest'
