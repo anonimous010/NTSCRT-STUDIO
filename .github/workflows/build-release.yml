@@ -16,9 +16,9 @@ jobs:
     name: Test Rust Core & Web Build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -38,6 +38,13 @@ jobs:
         run: |
           wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../src/wasm -- --features wasm
           rm -f src/wasm/.gitignore
+
+      - name: Upload compiled WASM module
+        uses: actions/upload-artifact@v7
+        with:
+          name: ntscrt-wasm
+          path: src/wasm
+          if-no-files-found: error
 
       - name: Install Node dependencies & build web
         run: |
@@ -63,15 +70,15 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown,${{ matrix.target }}
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -81,31 +88,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
             libssl-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
 
-      - name: Install wasm-pack & compile Rust WASM module
-        run: |
-          cargo install wasm-pack --locked
-          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../src/wasm -- --features wasm
-          rm -f src/wasm/.gitignore
+      - name: Download compiled Rust WASM module
+        uses: actions/download-artifact@v8
+        with:
+          name: ntscrt-wasm
+          path: src/wasm
 
       - name: Install Node dependencies
         run: npm install --legacy-peer-deps
 
       - name: Build Tauri Desktop Bundle (.exe / .AppImage)
-        uses: tauri-apps/tauri-action@v0
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        with:
-          projectPath: .
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect standalone Windows .exe
         if: matrix.platform == 'windows-latest'
@@ -123,7 +130,7 @@ jobs:
           find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.AppImage" -o -name "*.deb" \) -exec cp {} artifacts/ \;
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: artifacts/*
