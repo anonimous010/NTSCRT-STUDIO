@@ -25,7 +25,7 @@ permissions:
 jobs:
   verify-rust-and-web:
     name: Test Rust Core & Build Web (WASM SIMD)
-    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    if: ${{ github.repository == 'anonimous010/NTSCRT-STUDIO' && (github.event_name == 'push' || inputs.confirmar_compilacion == 'si') }}
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.pkgver.outputs.version }}
