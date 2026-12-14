@@ -121,17 +121,12 @@ jobs:
             bundles: appimage,deb
             artifact_name: ntscrt-linux-x64
             os_kind: linux
-          - label: macOS Apple Silicon (arm64)
+          - label: macOS (Apple Silicon arm64 + Intel x64)
             platform: macos-latest
             target: aarch64-apple-darwin
+            secondary_target: x86_64-apple-darwin
             bundles: dmg,app
-            artifact_name: ntscrt-macos-arm64
-            os_kind: macos
-          - label: macOS Intel (x64)
-            platform: macos-latest
-            target: x86_64-apple-darwin
-            bundles: dmg,app
-            artifact_name: ntscrt-macos-x64
+            artifact_name: ntscrt-macos
             os_kind: macos
 
     runs-on: ${{ matrix.platform }}
@@ -144,7 +139,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.secondary_target && format('{0},{1}', matrix.target, matrix.secondary_target) || matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -195,6 +190,14 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
+      - name: Build macOS Intel (x64) Desktop Bundle
+        if: matrix.secondary_target
+        continue-on-error: true
+        shell: bash
+        env:
+          NO_STRIP: "true"
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.secondary_target }} --bundles ${{ matrix.bundles }}
+
       - name: Collect Windows x64 Portable & Installer .exe
         if: matrix.os_kind == 'windows'
         shell: bash
@@ -212,18 +215,21 @@ jobs:
           find "target/${{ matrix.target }}/release/bundle" -type f \( -name "*.AppImage" -o -name "*.deb" \) ! -name "linuxdeploy*" -exec cp {} artifacts/ \;
           ls -la artifacts
 
-      - name: Collect macOS .dmg & .app archive
+      - name: Collect macOS .dmg & .app archives (arm64 + x64)
         if: matrix.os_kind == 'macos'
         shell: bash
         run: |
           mkdir -p artifacts
-          find "target/${{ matrix.target }}/release/bundle" -type f -name "*.dmg" -exec cp {} artifacts/ \;
-          APP_DIR=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
-          if [ -n "$APP_DIR" ]; then
-            ARCH_TAG="aarch64"
-            if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then ARCH_TAG="x64"; fi
-            tar -czf "artifacts/NTSCRT_${{ needs.verify-rust-and-web.outputs.version }}_${ARCH_TAG}-macOS.app.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
-          fi
+          for tgt in ${{ matrix.target }} ${{ matrix.secondary_target }}; do
+            [ -n "$tgt" ] || continue
+            find "target/$tgt/release/bundle" -type f -name "*.dmg" -exec cp {} artifacts/ \; 2>/dev/null || true
+            APP_DIR=$(find "target/$tgt/release/bundle/macos" -maxdepth 1 -type d -name "*.app" 2>/dev/null | head -n 1 || true)
+            if [ -n "$APP_DIR" ]; then
+              ARCH_TAG="aarch64"
+              if [ "$tgt" = "x86_64-apple-darwin" ]; then ARCH_TAG="x64"; fi
+              tar -czf "artifacts/NTSCRT_${{ needs.verify-rust-and-web.outputs.version }}_${ARCH_TAG}-macOS.app.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
+            fi
+          done
           ls -la artifacts
 
       - name: Upload build artifacts
@@ -235,8 +241,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-desktop
-    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    needs: [verify-rust-and-web, build-desktop]
+    if: ${{ always() && needs.verify-rust-and-web.result == 'success' && (github.event_name == 'push' || inputs.confirmar_compilacion == 'si') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v8
