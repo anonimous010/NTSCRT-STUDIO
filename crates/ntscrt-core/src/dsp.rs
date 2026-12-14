@@ -2300,9 +2300,10 @@ mod tests {
         ntsc_params.rf_vsb = 0.65;
         ntsc_params.rf_noise = 0.25;
         ntsc_params.rf_imp = 0.35;
-        ntsc_params.sound_beat = 0.5;
+        ntsc_params.rf_tune = 0.5;
         ntsc_params.comp = 0.85;
-        ntsc_params.diff_phase = 0.7;
+        ntsc_params.gen = 1.0;
+        ntsc_params.cphn = 0.4;
 
         let mut proc_hi = SignalProcessor::new(w, h);
         let out_hi = proc_hi.process_frame(&src_color, 0.3, 1, 2026, &ntsc_params, &[], true, false);
@@ -2315,7 +2316,8 @@ mod tests {
         bw_params.bw_era = 2.0;
         bw_params.bw_if_bw = 0.75;
         bw_params.bw_impulse = 0.65;
-        bw_params.bw_dot_crawl = 0.6;
+        bw_params.bw_mono_crawl = 0.6;
+        bw_params.bw_rf_beat = 0.4;
         bw_params.bw_tint = 1.0;
         bw_params.interlace = 2.0;
 
