@@ -7,6 +7,7 @@
 [![HTML5](https://img.shields.io/badge/HTML5-E34F26?logo=html5&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![CSS3](https://img.shields.io/badge/CSS3-1572B6?logo=css3&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://github.com/PabloEmir/ntscrt)
+![NTSCRT STUDIO](https://img.shields.io/badge/NTSCRT%20STUDIO-black?style=flat)
 
 **NTSCRT Studio** is a real-time **NTSC simulator**, **VHS effect** processor, **CRT shader** studio, and **analog TV filter** for video and images. It recreates composite artifacts, VHS tape distortion, RF noise, scanlines, phosphor glow, halation, CRT curvature, and sync instability in Rust and WebGL2.
 
