@@ -1,0 +1,265 @@
+name: Build Rust Core, Web & Cross-Platform Releases
+
+on:
+  push:
+    branches:
+      - "main"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      confirmar_compilacion:
+        description: "¿Seguro que deseas compilar Rust, WASM, Web y binarios para Windows, Linux y macOS?"
+        type: choice
+        required: true
+        default: "si"
+        options:
+          - "si"
+          - "no"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  verify-rust-and-web:
+    name: Test Rust Core & Build Web (WASM SIMD)
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.pkgver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Read release version from package.json
+        id: pkgver
+        run: echo "version=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests
+        run: cargo test -p ntscrt-core --all-features
+
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked
+
+      - name: Build Rust WASM core (SIMD)
+        run: |
+          wasm-pack build crates/ntscrt-core --target web --release --out-dir ../../src/wasm -- --features wasm
+          rm -f src/wasm/.gitignore
+
+      - name: Upload compiled WASM module
+        uses: actions/upload-artifact@v7
+        with:
+          name: ntscrt-wasm
+          path: src/wasm
+          if-no-files-found: error
+
+      - name: Install Node dependencies & build web
+        run: |
+          npm install --legacy-peer-deps
+          npm run lint
+          npm run build
+          mkdir -p web-artifact
+          cd dist && zip -r ../web-artifact/NTSCRT-web-dist.zip .
+
+      - name: Upload Web dist archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ntscrt-web-dist
+          path: web-artifact/NTSCRT-web-dist.zip
+          if-no-files-found: error
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy-pages:
+    name: Deploy Web App (GitHub Pages)
+    needs: verify-rust-and-web
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    continue-on-error: true
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    needs: verify-rust-and-web
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            artifact_name: ntscrt-windows-x64
+            os_kind: windows
+          - label: Linux x64
+            platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            artifact_name: ntscrt-linux-x64
+            os_kind: linux
+          - label: macOS (Apple Silicon arm64 + Intel x64)
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            secondary_target: x86_64-apple-darwin
+            bundles: dmg,app
+            artifact_name: ntscrt-macos
+            os_kind: macos
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.secondary_target && format('{0},{1}', matrix.target, matrix.secondary_target) || matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux Tauri & AppImage dependencies
+        if: matrix.os_kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Download compiled Rust WASM module
+        uses: actions/download-artifact@v8
+        with:
+          name: ntscrt-wasm
+          path: src/wasm
+
+      - name: Install Node dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Generate macOS .icns icon bundle
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        run: |
+          npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+          node -e "
+            const fs = require('fs');
+            const p = 'src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            if (!cfg.bundle.icon.includes('icons/icon.icns')) {
+              cfg.bundle.icon.push('icons/icon.icns');
+              fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+            }
+          "
+
+      - name: Build Tauri Desktop Bundle
+        shell: bash
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Build macOS Intel (x64) Desktop Bundle
+        if: matrix.secondary_target
+        continue-on-error: true
+        shell: bash
+        env:
+          NO_STRIP: "true"
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.secondary_target }} --bundles ${{ matrix.bundles }}
+
+      - name: Collect Windows x64 Portable & Installer .exe
+        if: matrix.os_kind == 'windows'
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          cp "target/${{ matrix.target }}/release/ntscrt-desktop.exe" "artifacts/NTSCRT-portable_x64.exe"
+          find "target/${{ matrix.target }}/release/bundle" -type f -name "*.exe" -exec cp {} artifacts/ \;
+          ls -la artifacts
+
+      - name: Collect Linux x64 .AppImage & .deb
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          find "target/${{ matrix.target }}/release/bundle" -type f \( -name "*.AppImage" -o -name "*.deb" \) ! -name "linuxdeploy*" -exec cp {} artifacts/ \;
+          ls -la artifacts
+
+      - name: Collect macOS .dmg & .app archives (arm64 + x64)
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          for tgt in ${{ matrix.target }} ${{ matrix.secondary_target }}; do
+            [ -n "$tgt" ] || continue
+            find "target/$tgt/release/bundle" -type f -name "*.dmg" -exec cp {} artifacts/ \; 2>/dev/null || true
+            APP_DIR=$(find "target/$tgt/release/bundle/macos" -maxdepth 1 -type d -name "*.app" 2>/dev/null | head -n 1 || true)
+            if [ -n "$APP_DIR" ]; then
+              ARCH_TAG="aarch64"
+              if [ "$tgt" = "x86_64-apple-darwin" ]; then ARCH_TAG="x64"; fi
+              tar -czf "artifacts/NTSCRT_${{ needs.verify-rust-and-web.outputs.version }}_${ARCH_TAG}-macOS.app.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
+            fi
+          done
+          ls -la artifacts
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify-rust-and-web, build-desktop]
+    if: ${{ always() && needs.verify-rust-and-web.result == 'success' && (github.event_name == 'push' || inputs.confirmar_compilacion == 'si') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: all-artifacts
+
+      - name: Gather release assets
+        run: |
+          mkdir -p release-assets
+          find all-artifacts -type f -exec cp {} release-assets/ \;
+          ls -la release-assets
+
+      - name: Publish Release v${{ needs.verify-rust-and-web.outputs.version }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.verify-rust-and-web.outputs.version) }}
+          name: "NTSCRT Studio v${{ needs.verify-rust-and-web.outputs.version }} (MP4/WebM Audio Fix & Fast Export)"
+          make_latest: true
+          generate_release_notes: true
+          files: release-assets/*
