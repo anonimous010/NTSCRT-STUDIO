@@ -40,11 +40,11 @@ The app is written in **Rust**, **TypeScript**, and **Tauri**. Its browser build
 Download the desktop builds and web bundle from [GitHub Releases](https://github.com/anonimous010/NTSCRT-STUDIO/releases):
 
 - Windows x64 portable executable: `NTSCRT-portable_x64.exe`
-- Windows x64 installer: `NTSCRT_0.2.0_x64-setup.exe`
-- Linux x64 AppImage: `NTSCRT_0.2.0_amd64.AppImage`
-- Linux x64 Debian package: `NTSCRT_0.2.0_amd64.deb`
-- macOS Apple Silicon (arm64): `NTSCRT_0.2.0_aarch64.dmg`
-- macOS Intel (x64): `NTSCRT_0.2.0_x64.dmg`
+- Windows x64 installer: `NTSCRT_0.3.0_x64-setup.exe`
+- Linux x64 AppImage: `NTSCRT_0.3.0_amd64.AppImage`
+- Linux x64 Debian package: `NTSCRT_0.3.0_amd64.deb`
+- macOS Apple Silicon (arm64): `NTSCRT_0.3.0_aarch64.dmg`
+- macOS Intel (x64): `NTSCRT_0.3.0_x64.dmg`
 - Web bundle: `NTSCRT-web-dist.zip` (and GitHub Pages when enabled)
 
 ## Quick Start
@@ -88,7 +88,7 @@ npm install
 npx --yes @tauri-apps/cli@2 build
 ```
 
-The GitHub Actions workflow builds Windows NSIS/portable `.exe` files and Linux `.AppImage`/`.deb` packages.
+The GitHub Actions workflow builds Windows NSIS/portable `.exe`, Linux `.AppImage`/`.deb`, and macOS Apple Silicon (`arm64`) / Intel (`x64`) `.dmg` & `.app` bundles.
 
 ## Tech Stack
 
@@ -97,7 +97,7 @@ The GitHub Actions workflow builds Windows NSIS/portable `.exe` files and Linux 
 - **TypeScript + React** — application interface and timeline
 - **WebGL2** — CRT rendering, phosphor masks, bloom, and persistence
 - **WebCodecs** — MP4 and WebM video encoding
-- **Tauri v2** — Windows and Linux desktop packaging
+- **Tauri v2** — Windows, Linux, and macOS desktop packaging
 - **Vite** — web development and builds
 - **GitHub Actions** — automated testing and release builds
 
@@ -105,7 +105,6 @@ The GitHub Actions workflow builds Windows NSIS/portable `.exe` files and Linux 
 
 - Additional period-specific VHS tape and B&W television presets
 - Broader export format and codec selection
-- macOS desktop builds
 - More custom preset sharing and project export options
 
 Planned items are not included in the current release unless explicitly listed in the Features section.

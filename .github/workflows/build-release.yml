@@ -2,6 +2,8 @@ name: Build Rust Core, Web & Cross-Platform Releases
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
@@ -25,12 +27,18 @@ jobs:
     name: Test Rust Core & Build Web (WASM SIMD)
     if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.pkgver.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+
+      - name: Read release version from package.json
+        id: pkgver
+        run: echo "version=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -81,6 +89,9 @@ jobs:
     needs: verify-rust-and-web
     if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
     continue-on-error: true
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -211,7 +222,7 @@ jobs:
           if [ -n "$APP_DIR" ]; then
             ARCH_TAG="aarch64"
             if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then ARCH_TAG="x64"; fi
-            tar -czf "artifacts/NTSCRT_0.2.0_${ARCH_TAG}-macOS.app.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
+            tar -czf "artifacts/NTSCRT_${{ needs.verify-rust-and-web.outputs.version }}_${ARCH_TAG}-macOS.app.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
           fi
           ls -la artifacts
 
@@ -238,10 +249,11 @@ jobs:
           find all-artifacts -type f -exec cp {} release-assets/ \;
           ls -la release-assets
 
-      - name: Publish Release v0.2.0
+      - name: Publish Release v${{ needs.verify-rust-and-web.outputs.version }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v0.2.0' }}
-          name: "NTSCRT Studio v0.2.0 (70s-90s RF/VHS/S-VHS Engine)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.verify-rust-and-web.outputs.version) }}
+          name: "NTSCRT Studio v${{ needs.verify-rust-and-web.outputs.version }} (70s-90s RF/VHS/S-VHS & Mac ARM64/Intel)"
           make_latest: true
+          generate_release_notes: true
           files: release-assets/*

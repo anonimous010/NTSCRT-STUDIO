@@ -525,6 +525,9 @@ export class SignalDsp {
           ng += bandW * 2;
           xo += bandW * A.tnw * sx * (Math.sin(y * 0.55 + t * 9) * 0.5 + (this.rnd() - 0.5) * 0.9);
         }
+        if (rfActive && (A.rfImp || 0) > 0.005 && this.rnd() < A.rfImp * 0.14) {
+          xo += (this.rnd() - 0.5) * A.rfImp * 14 * sx;
+        }
       }
 
       if (glitchOn) {
@@ -856,12 +859,15 @@ export class SignalDsp {
         const ccAmt = A.crossColor || 0;
         if (!ycClean && ccAmt > 0 && W > 3) {
           const psC = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
-          const ccGain = ccAmt * 0.85 * gMul;
+          const combAtten = 1 - Math.max(0, Math.min(1, A.comb || 0)) * 0.55;
+          const ccGain = ccAmt * 0.92 * gMul * combAtten;
           for (let x = 2; x < W - 1; x++) {
             const hf = Y[x] - 0.5 * (Y[x - 2] + Y[x + 1]);
-            if (Math.abs(hf) > 10) {
+            const ahf = Math.abs(hf);
+            if (ahf > 4) {
+              const knee = Math.min(1, (ahf - 4) / 14);
               const k = x % 3;
-              const leak = hf * ccGain * psC;
+              const leak = hf * knee * ccGain * psC;
               I[x] += leak * cos3[k];
               Q[x] += leak * sin3[k];
             }

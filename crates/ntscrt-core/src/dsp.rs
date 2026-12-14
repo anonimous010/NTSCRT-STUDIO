@@ -586,6 +586,9 @@ impl SignalProcessor {
                     ng += band_w * 2.0;
                     xo += band_w * a.tnw * sx * ((y as f32 * 0.55 + t * 9.0).sin() * 0.5 + (self.rnd() - 0.5) * 0.9);
                 }
+                if rf_active && a.rf_imp > 0.005 && self.rnd() < a.rf_imp * 0.14 {
+                    xo += (self.rnd() - 0.5) * a.rf_imp * 14.0 * sx;
+                }
             }
 
             if glitch_on {
@@ -937,12 +940,15 @@ impl SignalProcessor {
 
                 if !yc_clean && a.cross_color > 0.0 && w > 3 {
                     let ps_c = if ((y & 1) ^ f_odd) != 0 { -1.0f32 } else { 1.0f32 };
-                    let cc_gain = a.cross_color * 0.85 * g_mul;
+                    let comb_atten = 1.0 - a.comb.clamp(0.0, 1.0) * 0.55;
+                    let cc_gain = a.cross_color * 0.92 * g_mul * comb_atten;
                     for x in 2..(w - 1) {
                         let hf = self.y_line[x] - 0.5 * (self.y_line[x - 2] + self.y_line[x + 1]);
-                        if hf.abs() > 10.0 {
+                        let ahf = hf.abs();
+                        if ahf > 4.0 {
+                            let knee = ((ahf - 4.0) / 14.0).min(1.0);
                             let k = x % 3;
-                            let leak = hf * cc_gain * ps_c;
+                            let leak = hf * knee * cc_gain * ps_c;
                             self.i_line[x] += leak * cos3[k];
                             self.q_line[x] += leak * sin3[k];
                         }
@@ -2063,5 +2069,44 @@ mod tests {
         let out_svhs = proc_svhs.process_frame(&src, 0.25, 2, 1234, &svhs_params, &[], true, true).to_vec();
         assert_eq!(out_svhs.len(), w * h * 4);
         assert_ne!(out_rf, out_svhs);
+    }
+
+    #[test]
+    fn comb_filter_reduces_cross_color_on_luma_grid() {
+        let w = 64;
+        let h = 32;
+        let mut src = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v = if x % 3 == 0 { 235 } else { 20 };
+                src[i] = v;
+                src[i + 1] = v;
+                src[i + 2] = v;
+            }
+        }
+        let mut p_notch = NtscrtParams::default();
+        p_notch.yc_sep = 0.0;
+        p_notch.comp = 0.9;
+        p_notch.comb = 0.0;
+        p_notch.cross_color = 0.9;
+        p_notch.lnoise = 0.0;
+        p_notch.cnoise = 0.0;
+        p_notch.snow = 0.0;
+
+        let mut p_comb = p_notch.clone();
+        p_comb.comb = 1.0;
+
+        let mut proc_a = SignalProcessor::new(w, h);
+        let mut proc_b = SignalProcessor::new(w, h);
+        let out_a = proc_a.process_frame(&src, 0.0, 1, 777, &p_notch, &[], true, false).to_vec();
+        let out_b = proc_b.process_frame(&src, 0.0, 1, 777, &p_comb, &[], true, false).to_vec();
+
+        let chroma_energy = |buf: &[u8]| -> i64 {
+            buf.chunks_exact(4)
+                .map(|px| (px[0] as i64 - px[1] as i64).abs() + (px[1] as i64 - px[2] as i64).abs())
+                .sum()
+        };
+        assert!(chroma_energy(&out_b) < chroma_energy(&out_a));
     }
 }

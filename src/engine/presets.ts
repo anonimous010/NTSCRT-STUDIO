@@ -405,27 +405,27 @@ export const LOOKS: Record<string, ParamMap> = {
 
 export const CRTS: Record<string, ParamMap> = {
   'Consumer TV (Slot Mask)': {
-    scan: 0.6, mask: 0.45, maskT: 1, curve: 0.09, glow: 0.3, bloom: 0.35, persist: 0.18,
+    scan: 0.6, mask: 0.45, maskT: 1, curve: 0.09, glow: 0.3, bloom: 0.35, crtSag: 0.22, persist: 0.18,
     conv: 0.5, bezel: 0.25, glare: 0.15, warm: 0.08, vig: 0.3, cbri: 1.15,
   },
   '1950s P4 Monochrome TV': {
     bwOn: 1, bwPureCrt: 1, bwTint: 1, scan: 0.58, mask: 0, maskT: 0, curve: 0.22,
-    glow: 0.52, bloom: 0.55, persist: 0.36, conv: 0, bezel: 0.52, glare: 0.25, warm: -0.2, vig: 0.42, cbri: 1.15,
+    glow: 0.52, bloom: 0.55, bwHvSag: 0.48, persist: 0.36, conv: 0, bezel: 0.52, glare: 0.25, warm: -0.2, vig: 0.42, cbri: 1.15,
   },
   'Sony Trinitron (Aperture)': {
-    scan: 0.65, mask: 0.4, maskT: 0, curve: 0.04, glow: 0.25, bloom: 0.3, persist: 0.14,
+    scan: 0.65, mask: 0.4, maskT: 0, curve: 0.04, glow: 0.25, bloom: 0.3, crtSag: 0.1, persist: 0.14,
     conv: 0.2, bezel: 0.1, glare: 0.1, warm: -0.05, vig: 0.2, cbri: 1.2,
   },
   'PVM Studio Monitor (BVM)': {
-    scan: 0.75, mask: 0.48, maskT: 0, curve: 0.02, glow: 0.22, bloom: 0.28, persist: 0.24,
+    scan: 0.75, mask: 0.48, maskT: 0, curve: 0.02, glow: 0.22, bloom: 0.28, crtSag: 0.04, persist: 0.24,
     conv: 0.1, bezel: 0.08, glare: 0.06, warm: -0.02, vig: 0.15, cbri: 1.25,
   },
   '70s Woodgrain Curved TV': {
-    scan: 0.55, mask: 0.55, maskT: 1, curve: 0.18, glow: 0.45, bloom: 0.5, persist: 0.38,
+    scan: 0.55, mask: 0.55, maskT: 1, curve: 0.18, glow: 0.45, bloom: 0.5, crtSag: 0.52, persist: 0.38,
     conv: 1.1, bezel: 0.55, glare: 0.28, warm: 0.22, vig: 0.45, cbri: 1.12,
   },
   'Arcade 15kHz RGB': {
-    scan: 0.72, mask: 0.5, maskT: 3, curve: 0.08, glow: 0.35, bloom: 0.42, persist: 0.16,
+    scan: 0.72, mask: 0.5, maskT: 3, curve: 0.08, glow: 0.35, bloom: 0.42, crtSag: 0.16, persist: 0.16,
     conv: 0.25, bezel: 0.2, glare: 0.14, warm: 0.04, vig: 0.25, cbri: 1.25,
   },
   '90s Monitor (Shadow Mask)': {
@@ -437,19 +437,19 @@ export const CRTS: Record<string, ParamMap> = {
     conv: 0.12, bezel: 0.08, glare: 0.08, warm: -0.04, vig: 0.15, cbri: 1.24, crtSag: 0.04,
   },
   'crt-royale': {
-    scan: 0.65, mask: 0.5, maskT: 1, curve: 0.1, glow: 0.5, bloom: 0.55, persist: 0.22,
+    scan: 0.65, mask: 0.5, maskT: 1, curve: 0.1, glow: 0.5, bloom: 0.55, crtSag: 0.2, persist: 0.22,
     conv: 0.6, bezel: 0.3, glare: 0.15, warm: 0.05, vig: 0.4, cbri: 1.2,
   },
   'crt-hyllian': {
-    scan: 0.5, mask: 0.3, maskT: 0, curve: 0.06, glow: 0.3, bloom: 0.25, persist: 0.12,
+    scan: 0.5, mask: 0.3, maskT: 0, curve: 0.06, glow: 0.3, bloom: 0.25, crtSag: 0.1, persist: 0.12,
     conv: 0.2, bezel: 0.15, glare: 0.08, warm: 0, vig: 0.2, cbri: 1.1,
   },
   crtglow: {
-    scan: 0.45, mask: 0.35, maskT: 1, curve: 0.08, glow: 0.9, bloom: 0.8, persist: 0.32,
+    scan: 0.45, mask: 0.35, maskT: 1, curve: 0.08, glow: 0.9, bloom: 0.8, crtSag: 0.28, persist: 0.32,
     conv: 0.5, bezel: 0.25, glare: 0.2, warm: 0.1, vig: 0.3, cbri: 1.15,
   },
   crtsim: {
-    scan: 0.6, mask: 0.4, maskT: 2, curve: 0.14, glow: 0.4, bloom: 0.45, persist: 0.28,
+    scan: 0.6, mask: 0.4, maskT: 2, curve: 0.14, glow: 0.4, bloom: 0.45, crtSag: 0.38, persist: 0.28,
     conv: 0.8, bezel: 0.45, glare: 0.22, warm: 0.1, vig: 0.5, cbri: 1.15,
   },
 };

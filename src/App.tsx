@@ -1298,7 +1298,7 @@ export default function App() {
       <header className="studio-hdr">
         <div className="studio-brand">
           <h1>NTSCRT Studio</h1>
-          <span>VHS · ANALOG · CRT CONSOLE</span>
+          <span>v0.3.0 · RF · VHS/S-VHS · CRT</span>
         </div>
         <div className="studio-hdr-actions">
           <label className="b">
