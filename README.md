@@ -119,3 +119,5 @@ NTSCRT Studio recrea NTSC, VHS y televisores CRT en tiempo real. Incluye efectos
 - [GitHub Releases](https://github.com/anonimous010/NTSCRT-STUDIO/releases)
 - [Build workflow](https://github.com/anonimous010/NTSCRT-STUDIO/actions/workflows/build-release.yml)
 - [Repository](https://github.com/anonimous010/NTSCRT-STUDIO)
+
+Created with ai Gemini Hydrogen 4
