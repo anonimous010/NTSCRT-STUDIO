@@ -32,6 +32,7 @@ import {
 } from './engine/muxer';
 import { pickSaveDestination, saveToDestination, type SaveDestination } from './engine/fileSave';
 import { RustWasmAccelerator } from './engine/wasmBridge';
+import { demuxMp4Video } from './engine/mp4Demuxer';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const BASE_PARAMS = createBaseParams();
@@ -93,6 +94,8 @@ export default function App() {
   const outputRefs = useRef<Record<string, HTMLOutputElement | null>>({});
   const keyBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const objectUrlRef = useRef<string | null>(null);
+  const sourceFileRef = useRef<File | null>(null);
+  const audioDecodePromiseRef = useRef<Promise<boolean> | null>(null);
 
   // Structural UI state
   const [, setUiRevision] = useState(0);
@@ -394,7 +397,16 @@ export default function App() {
     ctx.restore();
   };
 
-  const produce = (t: number, A: ParamMap, S: number, sd0: number, frameIdx = 0, isExport = false) => {
+  const produce = (
+    t: number,
+    A: ParamMap,
+    S: number,
+    sd0: number,
+    frameIdx = 0,
+    isExport = false,
+    videoFrameOverride?: CanvasImageSource | null,
+    forceLite = false
+  ) => {
     const dsp = dspRef.current;
     const ds = dsCanvasRef.current;
     const dsx = dsCtxRef.current;
@@ -407,13 +419,15 @@ export default function App() {
     const { cw, ch, W, H } = setupSize(A, isExport);
     const DW = dsp.dw;
     const DH = dsp.dh;
-    const liteMode = p4ModeRef.current;
+    const liteMode = p4ModeRef.current || forceLite;
 
     if (!fz) {
       dsx.imageSmoothingEnabled = (Math.round(A.samp) || 0) === 1;
       const sx0 = (W - cw) * 0.5;
       const sy0 = (H - ch) * 0.5;
-      if (modeRef.current === 'image' && imgRef.current) {
+      if (videoFrameOverride) {
+        dsx.drawImage(videoFrameOverride, sx0, sy0, cw, ch, 0, 0, DW, DH);
+      } else if (modeRef.current === 'image' && imgRef.current) {
         dsx.drawImage(imgRef.current, sx0, sy0, cw, ch, 0, 0, DW, DH);
       } else if (modeRef.current === 'video' && videoRef.current) {
         dsx.drawImage(videoRef.current, sx0, sy0, cw, ch, 0, 0, DW, DH);
@@ -544,6 +558,10 @@ export default function App() {
     dspRef.current.resize(320, 240);
 
     wasmRef.current.init().catch(() => {});
+    if (typeof VideoEncoder !== 'undefined') {
+      pickCodec(640, 480, true, 30, 'auto').catch(() => {});
+      pickCodec(640, 480, false, 30, 'auto').catch(() => {});
+    }
 
     const onResize = () => fitPreview();
     window.addEventListener('resize', onResize);
@@ -663,6 +681,24 @@ export default function App() {
     };
   }, []);
 
+  /* ---- Warm WebCodecs cache whenever export target geometry/format changes ---- */
+  useEffect(() => {
+    if (typeof VideoEncoder === 'undefined') return;
+    const PW = [480, 640, 960, 1280][xq] || 960;
+    const { w: W, h: H } = srcDimRef.current;
+    const cr = Math.round(paramsRef.current.crop) || 0;
+    const rawDh = paramsRef.current.dh || 240;
+    const ar = [W / H, 4 / 3, 1, 16 / 9, 3 / 4][cr] || W / H;
+    const dh = Math.max(16, (rawDh | 0) & ~1);
+    const dw = Math.max(16, Math.round(dh * ar) & ~1);
+    const S = Math.max(1, Math.round(PW / dw));
+    const W2 = (dw * S) & ~1;
+    const H2 = (dh * S) & ~1;
+    const fps = xfps || 30;
+    pickCodec(W2, H2, true, fps, xfmt).catch(() => {});
+    pickCodec(W2, H2, false, fps, xfmt).catch(() => {});
+  }, [xq, xfps, xfmt]);
+
   /* ---- Media loading ---- */
   const loadFile = async (f: File | undefined | null) => {
     if (!f) return;
@@ -671,6 +707,8 @@ export default function App() {
     audioRef.current.ensure(vid);
     audioRef.current.stop();
     audioRef.current.abuf = null;
+    audioDecodePromiseRef.current = null;
+    sourceFileRef.current = null;
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
@@ -678,7 +716,14 @@ export default function App() {
     const u = URL.createObjectURL(f);
     objectUrlRef.current = u;
 
-    if (f.type.startsWith('video')) {
+    const lowerName = f.name.toLowerCase();
+    const isVideo =
+      f.type.startsWith('video') || /\.(mp4|m4v|mov|webm|mkv|avi|ogv|mpeg|mpg)$/i.test(lowerName);
+    const isImage =
+      f.type.startsWith('image') || /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(lowerName);
+
+    if (isVideo) {
+      sourceFileRef.current = f;
       vid.muted = false;
       vid.volume = 1;
       vid.preservesPitch = false;
@@ -702,10 +747,14 @@ export default function App() {
             setStatusText('Tap ▶ to start playback with sound.');
           });
       };
-      const maxAudioBytes = p4ModeRef.current ? 64 * 1024 * 1024 : 220 * 1024 * 1024;
-      const decoded = await audioRef.current.decodeFile(f, maxAudioBytes);
-      vid.muted = decoded;
-    } else if (f.type.startsWith('image')) {
+      const maxAudioBytes = p4ModeRef.current ? 256 * 1024 * 1024 : 512 * 1024 * 1024;
+      const decodePromise = audioRef.current.decodeFile(f, maxAudioBytes).then((decoded) => {
+        vid.muted = decoded;
+        return decoded;
+      });
+      audioDecodePromiseRef.current = decodePromise;
+      await decodePromise;
+    } else if (isImage) {
       const i = new Image();
       i.onload = () => {
         imgRef.current = i;
@@ -821,13 +870,16 @@ export default function App() {
   const seekVideoTo = (vid: HTMLVideoElement, s: number) =>
     new Promise<void>((res) => {
       if (Math.abs(vid.currentTime - s) < 0.002) return res();
-      const f = () => {
-        vid.removeEventListener('seeked', f);
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        vid.removeEventListener('seeked', finish);
         res();
       };
-      vid.addEventListener('seeked', f);
+      vid.addEventListener('seeked', finish);
       vid.currentTime = s;
-      setTimeout(res, 2500);
+      setTimeout(finish, 600);
     });
 
   const exportRT = async (saveDest: SaveDestination | null) => {
@@ -838,6 +890,10 @@ export default function App() {
       return;
     }
     audioRef.current.ensure(vid);
+    if (audioDecodePromiseRef.current) {
+      await audioDecodePromiseRef.current.catch(() => false);
+    }
+    vid.muted = !!audioRef.current.abuf;
     const fps = xfps || 30;
     const cs = oc.captureStream(fps);
     const tr = [...cs.getVideoTracks()];
@@ -847,6 +903,7 @@ export default function App() {
     const mt = [
       'video/mp4;codecs=avc1,mp4a.40.2',
       'video/mp4',
+      'video/webm;codecs=vp8,opus',
       'video/webm;codecs=vp9,opus',
       'video/webm',
     ].find((t) => MediaRecorder.isTypeSupported(t));
@@ -921,7 +978,8 @@ export default function App() {
 
     const fps = xfps || 30;
     const PW = [480, 640, 960, 1280][xq] || 960;
-    const hasA = modeRef.current === 'video' && !!audioRef.current.abuf;
+    const mayHaveA =
+      modeRef.current === 'video' && (!!audioRef.current.abuf || !!audioDecodePromiseRef.current);
     const dur = tlRef.current.dur;
     const N = Math.max(1, Math.floor(dur * fps));
 
@@ -932,9 +990,9 @@ export default function App() {
     const W2 = (DW * S) & ~1;
     const H2 = (DH * S) & ~1;
 
-    const cd = await pickCodec(W2, H2, hasA, fps, xfmt);
+    const cd = await pickCodec(W2, H2, mayHaveA, fps, xfmt);
     if (!cd) {
-      setStatusText('Selected format/codec is not supported on this device. Try Auto or MP4.');
+      setStatusText('Selected format/codec is not supported on this device. Try Auto or WebM.');
       return;
     }
 
@@ -961,6 +1019,27 @@ export default function App() {
     const ach: EncodedChunk[] = [];
 
     try {
+      // Finish or retry audio decoding so exported video keeps audio even if user clicked fast
+      if (modeRef.current === 'video') {
+        if (audioDecodePromiseRef.current) {
+          await audioDecodePromiseRef.current.catch(() => false);
+        }
+        if (!audioRef.current.abuf && sourceFileRef.current) {
+          const maxAudioBytes = p4ModeRef.current ? 256 * 1024 * 1024 : 512 * 1024 * 1024;
+          await audioRef.current.decodeFile(sourceFileRef.current, maxAudioBytes);
+        }
+      }
+      const encodeAudio =
+        modeRef.current === 'video' && !!audioRef.current.abuf && cd.audioSupported;
+
+      let hasAnyKey = false;
+      for (const _k in keysRef.current) {
+        hasAnyKey = true;
+        break;
+      }
+      const evalForFrame = (t: number) => (hasAnyKey ? evalAll(t) : paramsRef.current);
+      const forceLite = xqual <= 1;
+
       const plan = Array.from({ length: N }, (_, idx) => idx / fps);
       let vdesc: Uint8Array | null = null;
       let adesc: Uint8Array | null = null;
@@ -998,7 +1077,7 @@ export default function App() {
       }
       venc.configure(vcfg);
 
-      // Zero-copy GPU capture whenever DW*S === W2 && DH*S === H2 (guaranteed by even DW/DH!)
+      // Zero-copy GPU capture whenever DW*S === W2 && DH*S === H2
       const needCrop = oc.width !== W2 || oc.height !== H2;
       const xc = needCrop ? document.createElement('canvas') : null;
       const xcx = xc ? xc.getContext('2d') : null;
@@ -1034,7 +1113,7 @@ export default function App() {
         lastReportMs = now;
         const el = (now - t0) / 1000;
         const r = i / Math.max(0.1, el);
-        const pct = (i / N) * (hasA ? 0.9 : 1);
+        const pct = (i / N) * (encodeAudio ? 0.9 : 1);
         setProgress(pct);
         setStatusText(
           `Turbo Render ${Math.round((i / N) * 100)}% · ${r.toFixed(1)} fps · ~${Math.max(
@@ -1045,25 +1124,243 @@ export default function App() {
         await sleep(0);
       };
 
-      const playing = modeRef.current === 'video' && typeof vid.requestVideoFrameCallback === 'function';
-      if (playing) {
+      // Path A: Hardware WebCodecs MP4 VideoDecoder (300-1000+ fps without VSync/seek throttling)
+      let usedFastMp4Decoder = false;
+      if (
+        modeRef.current === 'video' &&
+        sourceFileRef.current &&
+        typeof VideoDecoder !== 'undefined' &&
+        typeof EncodedVideoChunk !== 'undefined'
+      ) {
+        try {
+          const mp4 = await demuxMp4Video(sourceFileRef.current);
+          if (mp4 && mp4.samples.length > 0) {
+            let decHw: HardwareAcceleration | null = null;
+            for (const hwTry of ['prefer-hardware', 'no-preference'] as const) {
+              const sup = await VideoDecoder.isConfigSupported({
+                codec: mp4.codec,
+                description: mp4.description.length ? mp4.description : undefined,
+                hardwareAcceleration: hwTry,
+              }).catch(() => ({ supported: false }));
+              if (sup.supported) {
+                decHw = hwTry;
+                break;
+              }
+            }
+
+            if (decHw) {
+              usedFastMp4Decoder = true;
+              const srcFile = sourceFileRef.current;
+              const decodedQueue: { pts: number; frame: VideoFrame }[] = [];
+              let curFrame: VideoFrame | null = null;
+              let decErr: Error | null = null;
+              let decFlushed = false;
+              let wakeOutput: (() => void) | null = null;
+
+              const vdec = new VideoDecoder({
+                output: (frame) => {
+                  decodedQueue.push({ pts: frame.timestamp, frame });
+                  if (decodedQueue.length > 1 && decodedQueue[decodedQueue.length - 1].pts < decodedQueue[decodedQueue.length - 2].pts) {
+                    decodedQueue.sort((a, b) => a.pts - b.pts);
+                  }
+                  if (wakeOutput) {
+                    const fn = wakeOutput;
+                    wakeOutput = null;
+                    fn();
+                  }
+                },
+                error: (e) => {
+                  decErr = e;
+                  if (wakeOutput) {
+                    const fn = wakeOutput;
+                    wakeOutput = null;
+                    fn();
+                  }
+                },
+              });
+
+              vdec.configure({
+                codec: mp4.codec,
+                description: mp4.description.length ? mp4.description : undefined,
+                hardwareAcceleration: decHw,
+              });
+
+              let sIdx = 0;
+              let winStart = 0;
+              let winEnd = 0;
+              let winBytes: Uint8Array | null = null;
+
+              const readSampleBytes = async (offset: number, size: number): Promise<Uint8Array> => {
+                if (!winBytes || offset < winStart || offset + size > winEnd) {
+                  const readSize = Math.max(2 * 1024 * 1024, size);
+                  winStart = offset;
+                  winEnd = Math.min(srcFile.size, offset + readSize);
+                  winBytes = new Uint8Array(await srcFile.slice(winStart, winEnd).arrayBuffer());
+                }
+                const rel = offset - winStart;
+                return winBytes.subarray(rel, rel + size);
+              };
+
+              const feedMore = async () => {
+                while (
+                  sIdx < mp4.samples.length &&
+                  vdec.decodeQueueSize < 8 &&
+                  decodedQueue.length < 10 &&
+                  !decErr
+                ) {
+                  const smp = mp4.samples[sIdx];
+                  const bytes = await readSampleBytes(smp.offset, smp.size);
+                  vdec.decode(
+                    new EncodedVideoChunk({
+                      type: smp.key || sIdx === 0 ? 'key' : 'delta',
+                      timestamp: smp.ptsUs,
+                      duration: smp.durUs,
+                      data: bytes,
+                    })
+                  );
+                  sIdx++;
+                }
+                if (sIdx >= mp4.samples.length && !decFlushed && !decErr) {
+                  decFlushed = true;
+                  vdec.flush().then(
+                    () => {
+                      if (wakeOutput) {
+                        const fn = wakeOutput;
+                        wakeOutput = null;
+                        fn();
+                      }
+                    },
+                    (e) => {
+                      decErr = e;
+                      if (wakeOutput) {
+                        const fn = wakeOutput;
+                        wakeOutput = null;
+                        fn();
+                      }
+                    }
+                  );
+                }
+              };
+
+              const waitForDecodeEvent = () =>
+                new Promise<void>((res) => {
+                  wakeOutput = res;
+                  setTimeout(() => {
+                    if (wakeOutput === res) {
+                      wakeOutput = null;
+                      res();
+                    }
+                  }, 150);
+                });
+
+              try {
+                const halfFrameUs = Math.round(500_000 / fps);
+                while (i < N && !xstopRef.current && !encErr && !decErr) {
+                  const targetUs = Math.round((i * 1e6) / fps);
+
+                  // Ensure decoder has produced past targetUs (or finished flushing)
+                  while (!decErr && !xstopRef.current) {
+                    while (
+                      decodedQueue.length > 0 &&
+                      (!curFrame || decodedQueue[0].pts <= targetUs + halfFrameUs)
+                    ) {
+                      curFrame?.close();
+                      curFrame = decodedQueue.shift()!.frame;
+                    }
+                    const haveNextAfter = decodedQueue.length > 0 && decodedQueue[0].pts > targetUs + halfFrameUs;
+                    if (curFrame && (haveNextAfter || (decFlushed && vdec.decodeQueueSize === 0))) {
+                      break;
+                    }
+                    await feedMore();
+                    if (!decodedQueue.length && (!decFlushed || vdec.decodeQueueSize > 0)) {
+                      await waitForDecodeEvent();
+                    } else if (decFlushed && vdec.decodeQueueSize === 0 && !decodedQueue.length) {
+                      break;
+                    }
+                  }
+
+                  if (decErr && i === 0) break;
+                  if (!curFrame) {
+                    if (decFlushed && vdec.decodeQueueSize === 0) break;
+                    continue;
+                  }
+
+                  const t = plan[i];
+                  produce(t, evalForFrame(t), S, (i + 1) * 7919 + 7, i, true, curFrame, forceLite);
+                  await emit();
+                  await maybeReport();
+                }
+              } finally {
+                curFrame?.close();
+                while (decodedQueue.length > 0) decodedQueue.shift()?.frame.close();
+                try {
+                  vdec.close();
+                } catch {
+                  // ignore
+                }
+              }
+
+              // If VideoDecoder hit an unsupported stream quirk on frame 0, fall back seamlessly
+              if (decErr && i === 0) {
+                usedFastMp4Decoder = false;
+              }
+            }
+          }
+        } catch {
+          if (i === 0) usedFastMp4Decoder = false;
+        }
+      }
+
+      // Path B: Accelerated <video> playback with requestVideoFrameCallback (no throttling < 2x)
+      const playing =
+        !usedFastMp4Decoder &&
+        modeRef.current === 'video' &&
+        typeof vid.requestVideoFrameCallback === 'function';
+      if (playing && i < N && !xstopRef.current && !encErr) {
         vid.muted = true;
         vid.loop = false;
-        await seekVideoTo(vid, 0);
-        let rate = 4.0;
+        await seekVideoTo(vid, plan[i] || 0);
+        let rate = 6.0;
         let dups = 0;
         let seen = 0;
-        vid.playbackRate = rate;
-        await vid.play();
+        let ended = false;
+        let resolveWait: (() => void) | null = null;
+        vid.onended = () => {
+          ended = true;
+          resolveWait?.();
+        };
+        try {
+          vid.playbackRate = rate;
+        } catch {
+          rate = 1;
+        }
+        await vid.play().catch(() => {});
         const nf = () =>
           new Promise<VideoFrameCallbackMetadata | null>((r) => {
-            const to = setTimeout(() => r(null), 2500);
-            vid.requestVideoFrameCallback((_a, m) => {
+            if (ended) return r(null);
+            let done = false;
+            const to = setTimeout(() => {
+              if (done) return;
+              done = true;
+              resolveWait = null;
+              r(null);
+            }, 900);
+            resolveWait = () => {
+              if (done) return;
+              done = true;
               clearTimeout(to);
+              resolveWait = null;
+              r(null);
+            };
+            vid.requestVideoFrameCallback((_a, m) => {
+              if (done) return;
+              done = true;
+              clearTimeout(to);
+              resolveWait = null;
               r(m);
             });
           });
-        while (i < N && !xstopRef.current && !encErr) {
+        while (i < N && !xstopRef.current && !encErr && !ended) {
           const m = await nf();
           if (!m) break;
           const mt = m.mediaTime;
@@ -1072,7 +1369,8 @@ export default function App() {
           let cnt = 0;
           while (i < N && i / fps <= mt + 0.5 / fps) {
             if (first) {
-              produce(i / fps, evalAll(i / fps), S, (i + 1) * 7919 + 7, i, true);
+              const t = plan[i];
+              produce(t, evalForFrame(t), S, (i + 1) * 7919 + 7, i, true, null, forceLite);
               first = false;
             }
             cnt++;
@@ -1081,24 +1379,30 @@ export default function App() {
           seen++;
           if (cnt > 1) dups += cnt - 1;
           if (seen % 15 === 0) {
-            if (dups > 2) rate = Math.max(0.5, rate * 0.85);
-            else if (!dups && rate < 16) rate = Math.min(16, rate * 1.35);
-            vid.playbackRate = rate;
+            if (dups > 4) rate = Math.max(2.0, rate * 0.9);
+            else if (dups <= 1 && rate < 12) rate = Math.min(12, rate * 1.25);
+            try {
+              vid.playbackRate = rate;
+            } catch {
+              // ignore
+            }
             dups = 0;
           }
           await maybeReport();
         }
+        vid.onended = null;
         vid.pause();
         vid.playbackRate = 1;
         vid.muted = !!audioRef.current.abuf;
       }
 
+      // Path C: Remaining frames / Demo card / Image sequence (full hardware speed!)
       for (; i < N && !xstopRef.current && !encErr; ) {
         const s = plan[i];
         if (modeRef.current === 'video') await seekVideoTo(vid, s);
-        produce(s, evalAll(s), S, (i + 1) * 7919 + 7, i, true);
+        produce(s, evalForFrame(s), S, (i + 1) * 7919 + 7, i, true, null, forceLite);
         await emit();
-        if ((i & 3) === 0) await maybeReport();
+        await maybeReport();
       }
 
       if (xstopRef.current) {
@@ -1109,21 +1413,31 @@ export default function App() {
       venc.close();
       if (encErr) throw encErr;
 
-      if (hasA) {
+      if (encodeAudio) {
         setProgress(0.92);
-        setStatusText('Rendering audio…');
-        const ab = await audioRef.current.renderOffline(plan, fps, (t) => {
-          const A = evalAll(t);
-          return computeAudioFx(
-            t,
-            A,
-            eventsRef.current,
-            evalParam,
-            !!paramsRef.current.audioOn,
-            bypassRef.current,
-            eqRef.current
-          );
-        });
+        setStatusText('Rendering & encoding audio…');
+        const directClean =
+          !paramsRef.current.audioOn &&
+          eventsRef.current.every((ev) => ev.type !== 'audio') &&
+          !eqRef.current &&
+          (paramsRef.current.rfOn || 0) < 0.5;
+        const ab = await audioRef.current.renderOffline(
+          plan,
+          fps,
+          (t) => {
+            const A = evalForFrame(t);
+            return computeAudioFx(
+              t,
+              A,
+              eventsRef.current,
+              evalParam,
+              !!paramsRef.current.audioOn,
+              bypassRef.current,
+              eqRef.current
+            );
+          },
+          directClean
+        );
         const aenc = new AudioEncoder({
           output: (c, m) => {
             const d = new Uint8Array(c.byteLength);
@@ -1138,8 +1452,10 @@ export default function App() {
         aenc.configure({ codec: cd.ac, sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 });
         const L = ab.getChannelData(0);
         const R = ab.numberOfChannels > 1 ? ab.getChannelData(1) : L;
-        for (let p = 0; p < ab.length; p += 4800) {
-          const nn = Math.min(4800, ab.length - p);
+        const totalAudioSamples = Math.min(ab.length, Math.ceil((N / fps) * 48000));
+        const aChunkSize = cd.ac === 'opus' ? 960 : 4096;
+        for (let p = 0; p < totalAudioSamples; p += aChunkSize) {
+          const nn = Math.min(aChunkSize, totalAudioSamples - p);
           const d = new Float32Array(nn * 2);
           d.set(L.subarray(p, p + nn), 0);
           d.set(R.subarray(p, p + nn), nn);
@@ -1175,11 +1491,17 @@ export default function App() {
 
       const totalSec = ((performance.now() - t0) / 1000).toFixed(1);
       const mb = (bytes.byteLength / 1048576).toFixed(1);
+      const audioNote =
+        modeRef.current === 'video' && !encodeAudio && mayHaveA
+          ? ' (video only — audio encoder unavailable)'
+          : cd.fallbackFromMp4
+          ? ' (WebM+Opus used for audio compatibility)'
+          : '';
 
       if (saveDest.kind !== 'download') {
         const savedMsg = await saveToDestination(saveDest, bytes);
         setProgress(null);
-        setStatusText(`${savedMsg} · ${mb} MB in ${totalSec}s`);
+        setStatusText(`${savedMsg} · ${mb} MB in ${totalSec}s${audioNote}`);
         const previewCap = p4ModeRef.current ? 16 * 1024 * 1024 : 64 * 1024 * 1024;
         if (bytes.byteLength < previewCap) {
           setExportResult({ blob: new Blob([bytes as unknown as BlobPart], { type: `video/${cd.f}` }), ext: cd.f });
@@ -1187,7 +1509,7 @@ export default function App() {
       } else {
         const blob = new Blob([bytes as unknown as BlobPart], { type: `video/${cd.f}` });
         setProgress(null);
-        setStatusText(`Rendered ${mb} MB (.${cd.f}) in ${totalSec}s.`);
+        setStatusText(`Rendered ${mb} MB (.${cd.f}) in ${totalSec}s.${audioNote}`);
         setExportResult({ blob, ext: cd.f });
       }
     } catch (e) {
@@ -1325,7 +1647,7 @@ export default function App() {
       <header className="studio-hdr">
         <div className="studio-brand">
           <h1>NTSCRT Studio</h1>
-          <span>v0.3.0 · RF · VHS/S-VHS · CRT</span>
+          <span>v0.3.1 · RF · VHS/S-VHS · CRT</span>
         </div>
         <div className="studio-hdr-actions">
           <label className="b">
@@ -1344,6 +1666,8 @@ export default function App() {
               videoRef.current?.pause();
               audioRef.current.stop();
               audioRef.current.abuf = null;
+              audioDecodePromiseRef.current = null;
+              sourceFileRef.current = null;
               srcDimRef.current = { w: 640, h: 480 };
               setMode('demo', Math.max(1, lenInput || 10));
               tlRef.current.play = true;

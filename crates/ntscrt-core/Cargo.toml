@@ -1,6 +1,6 @@
 [package]
 name = "ntscrt-core"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Zero-allocation NTSC/VHS/Glitch/CRT DSP core in Rust for WASM and native desktop"
 

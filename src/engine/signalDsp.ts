@@ -332,6 +332,12 @@ export class SignalDsp {
   ): Uint8ClampedArray {
     const W = this.dw;
     const H = this.dh;
+    const ilace = Math.round(A.interlace) || 0;
+    if ((A.bwOn || 0) > 0.5 && !ntscOn && !glitchOn && ilace !== 2 && !eventsRefHasActive(evs, t)) {
+      this.applyVintageBw(sd, false, t, frameIdx, A);
+      this.colorHvSagVal = 0;
+      return this.buf;
+    }
     const sx = W / 320;
     const tp = ntscOn ? Math.min(4, Math.max(0, Math.round(A.tape) || 0)) : 0;
     const per = Math.max(3, 6 * sx);
@@ -355,7 +361,6 @@ export class SignalDsp {
     const yb0 = yb1 - trR;
     const brw = Math.max(0.001, A.tnsm * trR * 0.6);
     const hd = (this.rnd() - 0.5) * 360;
-    const ilace = Math.round(A.interlace) || 0;
     const fOdd = frameIdx & 1;
     let colorYSum = 0;
 
@@ -921,7 +926,8 @@ export class SignalDsp {
             const cnRf = rfn * 38 * ng;
             const kInvDet = 100 / 0.625;
             const kIreOut = 255 / 92.5;
-            let sd0 = this.seed | 0;
+            let xsRf = this.seed | 0 || 71717;
+            const invURf = 2.3283064365386963e-10;
             for (let x = 0; x < W; x++) {
               const xm1 = x > 0 ? x - 1 : 0;
               const xm2 = x > 1 ? x - 2 : xm1;
@@ -930,18 +936,12 @@ export class SignalDsp {
               let mq = hasQ ? qScale * (0.65 * (ac - T[xm1]) + 0.35 * (T[xp1] - T[xm2])) : 0;
               let ni = 0;
               if (hasRfNoise) {
-                sd0 = (sd0 + 0x6d2b79f5) | 0;
-                let t1 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
-                t1 = (t1 + Math.imul(t1 ^ (t1 >>> 7), 61 | t1)) ^ t1;
-                const rA = ((t1 ^ (t1 >>> 14)) >>> 0) * 2.3283064365386963e-10;
-                sd0 = (sd0 + 0x6d2b79f5) | 0;
-                let t2 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
-                t2 = (t2 + Math.imul(t2 ^ (t2 >>> 7), 61 | t2)) ^ t2;
-                const rB = ((t2 ^ (t2 >>> 14)) >>> 0) * 2.3283064365386963e-10;
-                sd0 = (sd0 + 0x6d2b79f5) | 0;
-                let t3 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
-                t3 = (t3 + Math.imul(t3 ^ (t3 >>> 7), 61 | t3)) ^ t3;
-                const rC = ((t3 ^ (t3 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+                xsRf ^= xsRf << 13; xsRf ^= xsRf >>> 17; xsRf ^= xsRf << 5;
+                const rA = (xsRf >>> 0) * invURf;
+                xsRf ^= xsRf << 13; xsRf ^= xsRf >>> 17; xsRf ^= xsRf << 5;
+                const rB = (xsRf >>> 0) * invURf;
+                xsRf ^= xsRf << 13; xsRf ^= xsRf >>> 17; xsRf ^= xsRf << 5;
+                const rC = (xsRf >>> 0) * invURf;
                 ni = (rA + rB - 1.0) * 1.414 * rfSigma;
                 mq += (rB + rC - 1.0) * 1.2 * rfSigma;
                 I[x] += (rA - rC) * 1.65 * cnRf;
@@ -961,7 +961,7 @@ export class SignalDsp {
               const ireOut = (0.75 - vDet) * kInvDet;
               Y[x] = (ireOut - 7.5) * kIreOut;
             }
-            this.seed = sd0;
+            this.seed = xsRf;
           }
         }
 
@@ -1038,27 +1038,42 @@ export class SignalDsp {
         const fmN = A.fmNoise || 0;
         if (fmN > 0.005) {
           const fmAmp = fmN * tpSnr * gMul * 36 * ng;
-          let prevFm = (this.rnd() + this.rnd() - 1) * 1.25;
+          let xs = this.seed | 0 || 13579;
+          xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+          const ra0 = (xs >>> 0) * 2.3283064365386963e-10;
+          xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+          const rb0 = (xs >>> 0) * 2.3283064365386963e-10;
+          let prevFm = (ra0 + rb0 - 1) * 1.25;
           for (let x = 0; x < W; x++) {
-            const curFm = (this.rnd() + this.rnd() - 1) * 1.25;
-            const diffFm = curFm - prevFm;
+            xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+            const ra = (xs >>> 0) * 2.3283064365386963e-10;
+            xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+            const rb = (xs >>> 0) * 2.3283064365386963e-10;
+            const curFm = (ra + rb - 1) * 1.25;
+            Y[x] += (curFm - prevFm) * fmAmp;
             prevFm = curFm;
-            Y[x] += diffFm * fmAmp;
           }
+          this.seed = xs;
         }
         const fmSp = A.fmSparkle || 0;
         if (fmSp > 0.005 && W > 4) {
           const spProb = fmSp * 0.16 * gMul;
+          let xs = this.seed | 0 || 24681;
           for (let x = 1; x < W - 1; x++) {
             const edge = Y[x] - Y[x - 1];
-            if (Math.abs(edge) > 36 && this.rnd() < spProb) {
-              const slen = 1 + ((this.rnd() * 3.5 * sx) | 0);
-              const sval = edge > 0 ? 248 : 10;
-              const end = Math.min(W, x + slen);
-              for (let k = x; k < end; k++) Y[k] = sval;
-              x = end;
+            if (edge > 36 || edge < -36) {
+              xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+              if ((xs >>> 0) * 2.3283064365386963e-10 < spProb) {
+                xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+                const slen = 1 + ((((xs >>> 0) * 2.3283064365386963e-10) * 3.5 * sx) | 0);
+                const sval = edge > 0 ? 248 : 10;
+                const end = Math.min(W, x + slen);
+                for (let k = x; k < end; k++) Y[k] = sval;
+                x = end;
+              }
             }
           }
+          this.seed = xs;
         }
 
         if (A.bstreak > 0) {
@@ -1171,19 +1186,23 @@ export class SignalDsp {
         const cs = A.csat;
         const vb = A.vblend;
         const v2Blend = vb * 0.5;
-        for (let x = 0; x < W; x++) {
-          if (loss) {
-            I[x] = 0;
-            Q[x] = 0;
-          } else {
+        if (loss) {
+          I.fill(0, 0, W);
+          Q.fill(0, 0, W);
+        } else if (vb > 0 && y > 0) {
+          const keep = 1 - v2Blend;
+          for (let x = 0; x < W; x++) {
+            const a = tI[x] * cs;
+            const b = tQ[x] * cs;
+            I[x] = (a * ca - b * sa) * keep + vI[x] * v2Blend;
+            Q[x] = (a * sa + b * ca) * keep + vQ[x] * v2Blend;
+          }
+        } else {
+          for (let x = 0; x < W; x++) {
             const a = tI[x] * cs;
             const b = tQ[x] * cs;
             I[x] = a * ca - b * sa;
             Q[x] = a * sa + b * ca;
-          }
-          if (vb > 0 && y > 0) {
-            I[x] = I[x] * (1 - v2Blend) + vI[x] * v2Blend;
-            Q[x] = Q[x] * (1 - v2Blend) + vQ[x] * v2Blend;
           }
         }
 
@@ -1191,20 +1210,15 @@ export class SignalDsp {
         const ln = A.lnoise * gMul * tpSnr * 40 * ng;
         const cn = A.cnoise * gMul * tpSnr * 30 * ng;
         if (ln > 0 || cn > 0) {
-          let sd0 = this.seed | 0;
+          let xs = this.seed | 0 || 31337;
+          const invU = 2.3283064365386963e-10;
           for (let x = 0; x < W; x++) {
-            sd0 = (sd0 + 0x6d2b79f5) | 0;
-            let t1 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
-            t1 = (t1 + Math.imul(t1 ^ (t1 >>> 7), 61 | t1)) ^ t1;
-            const r1 = ((t1 ^ (t1 >>> 14)) >>> 0) * 2.3283064365386963e-10;
-            sd0 = (sd0 + 0x6d2b79f5) | 0;
-            let t2 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
-            t2 = (t2 + Math.imul(t2 ^ (t2 >>> 7), 61 | t2)) ^ t2;
-            const r2 = ((t2 ^ (t2 >>> 14)) >>> 0) * 2.3283064365386963e-10;
-            sd0 = (sd0 + 0x6d2b79f5) | 0;
-            let t3 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
-            t3 = (t3 + Math.imul(t3 ^ (t3 >>> 7), 61 | t3)) ^ t3;
-            const r3 = ((t3 ^ (t3 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+            xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+            const r1 = (xs >>> 0) * invU;
+            xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+            const r2 = (xs >>> 0) * invU;
+            xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+            const r3 = (xs >>> 0) * invU;
             v1 = v1 * 0.6 + (r1 - 0.5) * 0.8;
             v2 = v2 * 0.8 + (r2 - 0.5) * 0.6;
             v3 = v3 * 0.8 + (r3 - 0.5) * 0.6;
@@ -1212,7 +1226,7 @@ export class SignalDsp {
             I[x] += v2 * cn;
             Q[x] += v3 * cn;
           }
-          this.seed = sd0;
+          this.seed = xs;
         }
 
         // Colored magnetic oxide tape scratches & dropouts
@@ -1428,25 +1442,34 @@ export class SignalDsp {
 
       if (snowP > 0) {
         const sp = snowP * ng;
-        for (let x = 0; x < W; x++) {
-          if (this.rnd() < sp) Y[x] = this.rnd() * 255;
+        if (sp > 0.0001) {
+          let xs = this.seed | 0 || 98765;
+          const spThresh = (sp * 4294967295) >>> 0;
+          for (let x = 0; x < W; x++) {
+            xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+            if ((xs >>> 0) < spThresh) {
+              xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+              Y[x] = (xs & 255);
+            }
+          }
+          this.seed = xs;
         }
       }
       if (glitchOn && sig < 0.4) {
         const sgScale = (0.4 - sig) * 220;
-        for (let x = 0; x < W; x++) Y[x] += (this.rnd() - 0.5) * sgScale;
+        let xs = this.seed | 0 || 54321;
+        for (let x = 0; x < W; x++) {
+          xs ^= xs << 13; xs ^= xs >>> 17; xs ^= xs << 5;
+          Y[x] += ((xs >>> 0) * 2.3283064365386963e-10 - 0.5) * sgScale;
+        }
+        this.seed = xs;
       }
 
       const blank = glitchOn && ((A.bars > 0 && y >= H * (1 - A.bars)) || (A.barsT > 0 && y < H * A.barsT));
       const o = y * W * 4;
       if (blank) {
-        for (let x = 0; x < W; x++) {
-          const k = o + x * 4;
-          buf[k] = 0;
-          buf[k + 1] = 0;
-          buf[k + 2] = 0;
-          buf[k + 3] = 255;
-        }
+        buf.fill(0, o, o + W * 4);
+        for (let k = o + 3; k < o + W * 4; k += 4) buf[k] = 255;
       } else {
         for (let x = 0; x < W; x++) {
           const yy = Y[x];
@@ -1836,11 +1859,18 @@ export class SignalDsp {
     const cW = this.bwCoarseW;
     const cH = this.bwCoarseH;
     const bwCoarse = this.bwCoarse;
+    let xsG = this.seed | 0 || 42424;
+    const invUG = 2.3283064365386963e-10;
     if (coarseAmt > 0.01) {
       const cLen = cW * cH;
       for (let i = 0; i < cLen; i++) {
-        const r = this.rnd() + this.rnd() + this.rnd() - 1.5;
-        bwCoarse[i] = r * 0.92;
+        xsG ^= xsG << 13; xsG ^= xsG >>> 17; xsG ^= xsG << 5;
+        const r1 = (xsG >>> 0) * invUG;
+        xsG ^= xsG << 13; xsG ^= xsG >>> 17; xsG ^= xsG << 5;
+        const r2 = (xsG >>> 0) * invUG;
+        xsG ^= xsG << 13; xsG ^= xsG >>> 17; xsG ^= xsG << 5;
+        const r3 = (xsG >>> 0) * invUG;
+        bwCoarse[i] = (r1 + r2 + r3 - 1.5) * 0.92;
       }
       for (let cy = 0; cy < cH; cy++) {
         const ro = cy * cW;
@@ -1861,15 +1891,17 @@ export class SignalDsp {
     const cgAmp = coarseAmt * 56;
     let avgSum = 0;
 
-    let sdGrain = this.seed | 0;
     const inv255 = 0.00392157;
+    const vigK = vigAmt * 0.42;
+    const hasCg = cgAmp > 0;
+    const hasFg = gAmp > 0;
     for (let y = 0; y < H; y++) {
       const row = y * W;
       const ny = (y + 0.5) * invHalfH - 1;
       const ny2 = ny * ny;
-      const cyF = cH > 1 ? (y * 0.5) % (cH - 1.001) : 0;
-      const cy0 = cyF | 0;
-      const cfy = cyF - cy0;
+      const cy0 = y >> 1;
+      const oddY = (y & 1) !== 0;
+      const cRowBase = cy0 * cW;
       let prevG = 0;
 
       for (let x = 0; x < W; x++) {
@@ -1884,7 +1916,7 @@ export class SignalDsp {
 
         if (vigAmt > 0) {
           const nx = (x + 0.5) * invHalfW - 1;
-          const vf = 1 - vigAmt * 0.42 * (nx * nx + ny2);
+          const vf = 1 - vigK * (nx * nx + ny2);
           v *= vf < 0.22 ? 0.22 : vf;
         }
 
@@ -1894,30 +1926,26 @@ export class SignalDsp {
         let midW = 1.0 - dMid * dMid * 1.7;
         if (midW < 0.26) midW = 0.26;
 
-        // Coarse heavy grain clumps ("granito grueso")
-        if (cgAmp > 0) {
-          const cxF = (x * 0.5) % (cW - 1.001);
-          const cx0 = cxF | 0;
-          const cfx = cxF - cx0;
-          const cRow0 = cy0 * cW + cx0;
-          const c00 = bwCoarse[cRow0];
-          const c10 = bwCoarse[cRow0 + 1];
-          const c01 = bwCoarse[cRow0 + cW];
-          const c11 = bwCoarse[cRow0 + cW + 1];
-          const coarse = (c00 * (1 - cfx) + c10 * cfx) * (1 - cfy) + (c01 * (1 - cfx) + c11 * cfx) * cfy;
+        // Coarse heavy grain clumps ("granito grueso") via fast bitshift bilinear lookup
+        if (hasCg) {
+          const cIdx = cRowBase + (x >> 1);
+          const c00 = bwCoarse[cIdx];
+          let coarse: number;
+          if ((x & 1) === 0) {
+            coarse = oddY ? (c00 + bwCoarse[cIdx + cW]) * 0.5 : c00;
+          } else {
+            const top = (c00 + bwCoarse[cIdx + 1]) * 0.5;
+            coarse = oddY ? (top + (bwCoarse[cIdx + cW] + bwCoarse[cIdx + cW + 1]) * 0.5) * 0.5 : top;
+          }
           v += coarse * cgAmp * midW;
         }
 
-        // Fine 2D correlated silver/RF grain ("granito") using inlined Mulberry32 PRNG
-        if (gAmp > 0) {
-          sdGrain = (sdGrain + 0x6d2b79f5) | 0;
-          let t1 = Math.imul(sdGrain ^ (sdGrain >>> 15), 1 | sdGrain);
-          t1 = (t1 + Math.imul(t1 ^ (t1 >>> 7), 61 | t1)) ^ t1;
-          const r1 = ((t1 ^ (t1 >>> 14)) >>> 0) * 2.3283064365386963e-10;
-          sdGrain = (sdGrain + 0x6d2b79f5) | 0;
-          let t2 = Math.imul(sdGrain ^ (sdGrain >>> 15), 1 | sdGrain);
-          t2 = (t2 + Math.imul(t2 ^ (t2 >>> 7), 61 | t2)) ^ t2;
-          const r2 = ((t2 ^ (t2 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+        // Fine 2D correlated silver/RF grain ("granito") using inlined Xorshift32
+        if (hasFg) {
+          xsG ^= xsG << 13; xsG ^= xsG >>> 17; xsG ^= xsG << 5;
+          const r1 = (xsG >>> 0) * invUG;
+          xsG ^= xsG << 13; xsG ^= xsG >>> 17; xsG ^= xsG << 5;
+          const r2 = (xsG >>> 0) * invUG;
           const raw = (r1 + r2 - 1) * 1.28;
           const clump = raw * 0.58 + prevG * 0.24 + bwGrainRow[x] * 0.18;
           prevG = clump;
@@ -1928,7 +1956,7 @@ export class SignalDsp {
         bwLuma[row + x] = v < 0 ? 0 : v > 255 ? 255 : v;
       }
     }
-    this.seed = sdGrain;
+    this.seed = xsG;
 
     // Track average luma for CRT HV Regulation Sag (anode voltage drop under high beam current)
     const frameNorm = Math.min(1, Math.max(0, avgSum / Math.max(1, total * 255)));

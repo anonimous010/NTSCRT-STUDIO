@@ -203,13 +203,21 @@ export class AudioEngine {
     if (this.mg) this.mg.gain.value = m ? 0 : 1.04;
   }
 
-  public async decodeFile(file: File, maxBytes = 220 * 1024 * 1024): Promise<boolean> {
-    if (!this.actx || file.size > maxBytes) {
+  public async decodeFile(file: File, maxBytes = 512 * 1024 * 1024): Promise<boolean> {
+    if (file.size > maxBytes) {
       this.abuf = null;
       return false;
     }
     try {
-      this.abuf = await this.actx.decodeAudioData(await file.arrayBuffer());
+      const buf = await file.arrayBuffer();
+      const ctx =
+        this.actx ||
+        (typeof OfflineAudioContext !== 'undefined' ? new OfflineAudioContext(1, 1, 48000) : null);
+      if (!ctx) {
+        this.abuf = null;
+        return false;
+      }
+      this.abuf = await ctx.decodeAudioData(buf);
       return true;
     } catch {
       this.abuf = null;
@@ -282,13 +290,24 @@ export class AudioEngine {
   public async renderOffline(
     plan: number[],
     fps: number,
-    getFx: (t: number) => AudioFxState
+    getFx: (t: number) => AudioFxState,
+    directClean = false
   ): Promise<AudioBuffer> {
+    const abuf = this.abuf!;
     const sr = 48000;
     const n = Math.ceil((plan.length / fps) * sr);
+    if (directClean && abuf.sampleRate === sr) {
+      return abuf;
+    }
     const oc2 = new OfflineAudioContext(2, n, sr);
     const src = oc2.createBufferSource();
-    src.buffer = this.abuf!;
+    src.buffer = abuf;
+
+    if (directClean) {
+      src.connect(oc2.destination);
+      src.start(0, plan[0] || 0);
+      return oc2.startRendering();
+    }
 
     const hp = oc2.createBiquadFilter();
     hp.type = 'highpass';
@@ -338,10 +357,12 @@ export class AudioEngine {
     hog.connect(comp2);
     ho.start(0);
 
-    for (let i = 0; i < plan.length; i++) {
+    // Step automation at ~10Hz instead of per-frame (cuts OfflineAudioContext graph overhead ~5x)
+    const step = Math.max(1, Math.round(fps / 10));
+    for (let i = 0; i < plan.length; i += step) {
       const o = i / fps;
       const fx = getFx(plan[i]);
-      if (!i) {
+      if (i === 0) {
         src.playbackRate.setValueAtTime(fx.sp, 0);
         src.detune.setValueAtTime(fx.c, 0);
         f.frequency.setValueAtTime(fx.f, 0);
@@ -355,7 +376,7 @@ export class AudioEngine {
         hog.gain.linearRampToValueAtTime(fx.hum * 0.045, o);
       }
     }
-    src.start(0, plan[0]);
+    src.start(0, plan[0] || 0);
     return oc2.startRendering();
   }
 }

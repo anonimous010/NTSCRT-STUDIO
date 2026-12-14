@@ -116,13 +116,13 @@ export function muxWebM(o: {
   let c0 = 0;
   for (let idx = 0; idx < all.length; idx++) {
     const c = all[idx];
-    const ms = Math.round(c.ts / 1000);
+    const ms = Math.max(0, Math.round(c.ts / 1000));
     if (!cur || ms - c0 >= 2000 || (c.tn === 1 && c.key && ms - c0 >= 1000)) {
       if (cur) cl.push(EB(0x1f43b675, EB(0xe7, uint(c0)), ...cur));
       cur = [];
       c0 = ms;
     }
-    const rel = ms - c0;
+    const rel = Math.max(0, Math.min(32767, ms - c0));
     cur.push(EB(0xa3, [0x80 | c.tn, (rel >> 8) & 255, rel & 255, c.key ? 0x80 : 0], c.data));
   }
   if (cur) cl.push(EB(0x1f43b675, EB(0xe7, uint(c0)), ...cur));
@@ -165,17 +165,24 @@ const fb = (t: string, v: number, f: number, ...c: ByteLike[]): Uint8Array =>
 const MAT = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
 
 function tbl(ch: EncodedChunk[], ts: number, last?: number) {
-  const dts = ch.map((c) => Math.round((c.ts * ts) / 1e6));
-  const du = dts.map((d, i) =>
-    i < dts.length - 1 ? dts[i + 1] - d : Math.max(1, Math.round(((last || ch[i].dur || 33333) * ts) / 1e6))
-  );
+  const dts = new Array<number>(ch.length);
+  for (let i = 0; i < ch.length; i++) {
+    const raw = Math.max(0, Math.round((ch[i].ts * ts) / 1e6));
+    dts[i] = i > 0 && raw <= dts[i - 1] ? dts[i - 1] + 1 : raw;
+  }
   const st: [number, number][] = [];
-  for (const d of du) {
+  let totalDur = 0;
+  for (let i = 0; i < dts.length; i++) {
+    const d =
+      i < dts.length - 1
+        ? Math.max(1, dts[i + 1] - dts[i])
+        : Math.max(1, Math.round(((last || ch[i].dur || 33333) * ts) / 1e6));
+    totalDur += d;
     const l = st[st.length - 1];
     if (l && l[1] === d) l[0]++;
     else st.push([1, d]);
   }
-  return { st, dur: du.reduce((a, b) => a + b, 0) };
+  return { st, dur: totalDur };
 }
 
 export function muxMP4(o: {
@@ -189,7 +196,7 @@ export function muxMP4(o: {
 }): Uint8Array {
   const { w, h, vch, vdesc, ach, adesc, sr } = o;
   const hasA = ach && ach.length > 0;
-  const adsc = adesc || new Uint8Array([0x11, 0x90]);
+  const adsc = adesc && adesc.length > 0 ? adesc : new Uint8Array([0x11, 0x90]);
   if (!vdesc) throw new Error('Missing AVC decoderConfig description.');
   const vt = tbl(vch, 90000);
   const at = hasA ? tbl(ach, sr, (1024 * 1e6) / sr) : null;
@@ -292,9 +299,19 @@ export function muxMP4(o: {
     );
     let atr: Uint8Array = new Uint8Array(0);
     if (hasA && at) {
+      // ISO/IEC 14496-1 ES_Descriptor -> DecoderConfigDescriptor (strictly 13 bytes + dsi)
       const dsi = [5, adsc.length, ...adsc];
-      const dcd = [4, 13 + dsi.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...dsi];
-      const es = [3, 6 + dcd.length, 0, 0, 0, ...dcd, 6, 1, 2];
+      const dcd = [
+        4,
+        13 + dsi.length,
+        0x40, // ObjectTypeIndication: Audio ISO/IEC 14496-3 (AAC)
+        0x15, // StreamType: AudioStream (5 << 2 | 1)
+        0, 0, 0, // bufferSizeDB (3 bytes)
+        0, 1, 0xf4, 0, // maxBitrate: 128000 bps (4 bytes)
+        0, 1, 0xf4, 0, // avgBitrate: 128000 bps (4 bytes)
+        ...dsi,
+      ];
+      const es = [3, 6 + dcd.length, 0, 2, 0, ...dcd, 6, 1, 2];
       const mp4a = bx(
         'mp4a',
         [0, 0, 0, 0, 0, 0, 0, 1],
@@ -347,29 +364,47 @@ export function muxMP4(o: {
 
 export type ExportFormatId = 'auto' | 'mp4-h264' | 'mp4-high' | 'webm-vp9' | 'webm-vp8';
 
+export interface SelectedCodec {
+  c: string;
+  f: 'mp4' | 'webm';
+  ac: string;
+  hw: HardwareAcceleration;
+  audioSupported: boolean;
+  fallbackFromMp4?: boolean;
+}
+
+const codecCache = new Map<string, SelectedCodec | null>();
+
 export async function pickCodec(
   w: number,
   h: number,
   hasA: boolean,
   fps: number,
   format: ExportFormatId = 'auto'
-) {
+): Promise<SelectedCodec | null> {
+  const key = `${w}x${h}:${hasA ? 1 : 0}:${fps}:${format}`;
+  const cached = codecCache.get(key);
+  if (cached !== undefined) return cached;
+
   const byFormat: Record<ExportFormatId, [string, 'mp4' | 'webm'][]> = {
     auto: [
       ['avc1.420028', 'mp4'],
       ['avc1.640028', 'mp4'],
-      ['vp09.00.10.08', 'webm'],
       ['vp8', 'webm'],
+      ['vp09.00.10.08', 'webm'],
     ],
     'mp4-h264': [
       ['avc1.420028', 'mp4'],
       ['avc1.4d0028', 'mp4'],
       ['avc1.42001f', 'mp4'],
+      // Fallback with Opus audio when browser lacks proprietary AAC encoder (e.g. Linux Chromium)
+      ['vp8', 'webm'],
     ],
     'mp4-high': [
       ['avc1.640028', 'mp4'],
       ['avc1.4d0028', 'mp4'],
       ['avc1.420028', 'mp4'],
+      ['vp8', 'webm'],
     ],
     'webm-vp9': [
       ['vp09.00.10.08', 'webm'],
@@ -381,7 +416,10 @@ export async function pickCodec(
     ],
   };
 
+  const hasAudioEnc = typeof AudioEncoder !== 'undefined';
   const candidates = byFormat[format] || byFormat.auto;
+  const wantsMp4 = format === 'mp4-h264' || format === 'mp4-high';
+
   for (const hw of ['prefer-hardware', 'no-preference'] as const) {
     for (const [c, f] of candidates) {
       try {
@@ -395,21 +433,67 @@ export async function pickCodec(
         });
         if (!vs.supported) continue;
         const ac = f === 'mp4' ? 'mp4a.40.2' : 'opus';
+        let audioOk = true;
         if (hasA) {
-          const as = await AudioEncoder.isConfigSupported({
-            codec: ac,
-            sampleRate: 48000,
-            numberOfChannels: 2,
-            bitrate: 128000,
-          });
-          if (!as.supported) continue;
+          if (!hasAudioEnc) {
+            audioOk = false;
+          } else {
+            const as = await AudioEncoder.isConfigSupported({
+              codec: ac,
+              sampleRate: 48000,
+              numberOfChannels: 2,
+              bitrate: 128000,
+            });
+            audioOk = !!as.supported;
+          }
+          if (!audioOk) continue;
         }
-        return { c, f, ac, hw };
+        const res: SelectedCodec = {
+          c,
+          f,
+          ac,
+          hw,
+          audioSupported: hasA ? audioOk : true,
+          fallbackFromMp4: wantsMp4 && f !== 'mp4',
+        };
+        codecCache.set(key, res);
+        return res;
       } catch {
         // try next
       }
     }
   }
+
+  // Last-resort: allow video-only if audio encoder is completely absent on device
+  if (hasA) {
+    for (const [c, f] of candidates) {
+      try {
+        const vs = await VideoEncoder.isConfigSupported({
+          codec: c,
+          width: w,
+          height: h,
+          bitrate: 6e6,
+          framerate: fps,
+          hardwareAcceleration: 'no-preference',
+        });
+        if (vs.supported) {
+          const res: SelectedCodec = {
+            c,
+            f,
+            ac: f === 'mp4' ? 'mp4a.40.2' : 'opus',
+            hw: 'no-preference',
+            audioSupported: false,
+          };
+          codecCache.set(key, res);
+          return res;
+        }
+      } catch {
+        // try next
+      }
+    }
+  }
+
+  codecCache.set(key, null);
   return null;
 }
 

@@ -40,11 +40,11 @@ The app is written in **Rust**, **TypeScript**, and **Tauri**. Its browser build
 Download the desktop builds and web bundle from [GitHub Releases](https://github.com/anonimous010/NTSCRT-STUDIO/releases):
 
 - Windows x64 portable executable: `NTSCRT-portable_x64.exe`
-- Windows x64 installer: `NTSCRT_0.3.0_x64-setup.exe`
-- Linux x64 AppImage: `NTSCRT_0.3.0_amd64.AppImage`
-- Linux x64 Debian package: `NTSCRT_0.3.0_amd64.deb`
-- macOS Apple Silicon (arm64): `NTSCRT_0.3.0_aarch64.dmg`
-- macOS Intel (x64): `NTSCRT_0.3.0_x64.dmg`
+- Windows x64 installer: `NTSCRT_0.3.1_x64-setup.exe`
+- Linux x64 AppImage: `NTSCRT_0.3.1_amd64.AppImage`
+- Linux x64 Debian package: `NTSCRT_0.3.1_amd64.deb`
+- macOS Apple Silicon (arm64): `NTSCRT_0.3.1_aarch64.dmg`
+- macOS Intel (x64): `NTSCRT_0.3.1_x64.dmg`
 - Web bundle: `NTSCRT-web-dist.zip` (and GitHub Pages when enabled)
 
 ## Quick Start
