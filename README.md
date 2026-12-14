@@ -27,9 +27,7 @@ The app is written in **Rust**, **TypeScript**, and **Tauri**. Its browser build
 - Custom text overlays and VCR-style OSD presets
 - PNG still capture and MP4/WebM video export
 - WebAssembly acceleration in the browser and native Tauri desktop builds
-
-## Screenshots
-
+- 
 ## Screenshots
 
 ![NTSCRT Studio example](EXAMPLE1.PNG)
