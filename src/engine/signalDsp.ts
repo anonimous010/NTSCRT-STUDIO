@@ -1,5 +1,17 @@
 import type { ParamMap, TimelineEvent } from './presets';
 
+const EMPTY_U8 = new Uint8ClampedArray(0);
+const EMPTY_F32 = new Float32Array(0);
+
+// 4 KB L1-cache-resident sine lookup table for Pentium 4 / legacy FPU speedup
+const SIN_BITS = 10;
+const SIN_MASK = (1 << SIN_BITS) - 1;
+const RAD_TO_LUT = (1 << SIN_BITS) / (Math.PI * 2);
+const SIN_LUT = new Float32Array(1 << SIN_BITS);
+for (let i = 0; i < SIN_LUT.length; i++) {
+  SIN_LUT[i] = Math.sin((i * Math.PI * 2) / SIN_LUT.length);
+}
+
 const ss = (x: number): number => {
   const c = x < 0 ? 0 : x > 1 ? 1 : x;
   return c * c * (3 - 2 * c);
@@ -125,8 +137,8 @@ export class SignalDsp {
   private readonly RKN = 8;
   private readonly RK = new Float32Array(9);
   private rkP = 0;
-  private readonly cos3 = new Float32Array([1, -0.5, -0.5]);
-  private readonly sin3 = new Float32Array([0, 0.8660254, -0.8660254]);
+  private cosSc = new Float32Array(0);
+  private sinSc = new Float32Array(0);
 
   // Reusable event lists (cleared via length = 0)
   private readonly lnList: TrackLine[] = [];
@@ -140,7 +152,8 @@ export class SignalDsp {
     this.dw = w;
     this.dh = h;
     this.buf = new Uint8ClampedArray(w * h * 4);
-    this.prevSd = new Uint8ClampedArray(w * h * 4);
+    // Lazy allocations: prevSd and B&W buffers are only allocated when actually enabled
+    this.prevSd = EMPTY_U8;
     this.hasPrevSd = false;
 
     const len = w + 4;
@@ -165,23 +178,81 @@ export class SignalDsp {
     this.tI = new Float32Array(len);
     this.tQ = new Float32Array(len);
 
-    this.liqBuf = new Float32Array(h);
+    // NTSC-M 3.579545 MHz subcarrier oscillator across 52.6us active line (188.28 cycles/line),
+    // clamped below pixel Nyquist limit (2*PI/3 rad/px) at low preview widths to prevent aliasing
+    this.cosSc = new Float32Array(w);
+    this.sinSc = new Float32Array(w);
+    const omegaSc = w > 564 ? (6.28318530718 * 188.28) / w : 2.09439510239;
+    for (let x = 0; x < w; x++) {
+      const th = omegaSc * x;
+      this.cosSc[x] = Math.cos(th);
+      this.sinSc[x] = Math.sin(th);
+    }
+
+    this.liqBuf = EMPTY_F32;
     this.sbLxPool = [];
-    this.bwLuma = new Float32Array(w * h);
-    this.bwHi = new Float32Array(w * h);
-    this.bwLagBuf = new Float32Array(w * h);
-    this.bwChroma = new Float32Array(w * h);
-    this.bwBloom = new Float32Array(Math.max(w, h));
-    this.bwRowTmp = new Float32Array(w);
-    this.bwGrainRow = new Float32Array(w);
-    this.bwCoarseW = Math.max(8, (w >> 1) + 2);
-    this.bwCoarseH = Math.max(8, (h >> 1) + 2);
-    this.bwCoarse = new Float32Array(this.bwCoarseW * this.bwCoarseH);
-    this.hasBwLag = false;
+    this.releaseBwBuffers();
     this.bwHvSagVal = 0;
     this.hvSagState = 0;
     this.colorHvSagVal = 0;
     this.colorHvSagState = 0;
+  }
+
+  public releaseBwBuffers() {
+    this.bwLuma = EMPTY_F32;
+    this.bwHi = EMPTY_F32;
+    this.bwLagBuf = EMPTY_F32;
+    this.bwChroma = EMPTY_F32;
+    this.bwBloom = EMPTY_F32;
+    this.bwRowTmp = EMPTY_F32;
+    this.bwGrainRow = EMPTY_F32;
+    this.bwCoarse = EMPTY_F32;
+    this.bwCoarseW = 0;
+    this.bwCoarseH = 0;
+    this.hasBwLag = false;
+  }
+
+  private ensureBwBuffers(needLag: boolean, needHi: boolean, needCrawl: boolean, needCoarse: boolean) {
+    const w = this.dw;
+    const h = this.dh;
+    const total = w * h;
+    if (this.bwLuma.length !== total) this.bwLuma = new Float32Array(total);
+    if (needHi) {
+      if (this.bwHi.length !== total) this.bwHi = new Float32Array(total);
+    } else if (this.bwHi.length > 0) {
+      this.bwHi = EMPTY_F32;
+    }
+    if (needLag) {
+      if (this.bwLagBuf.length !== total) {
+        this.bwLagBuf = new Float32Array(total);
+        this.hasBwLag = false;
+      }
+    } else if (this.bwLagBuf.length > 0) {
+      this.bwLagBuf = EMPTY_F32;
+      this.hasBwLag = false;
+    }
+    if (needCrawl) {
+      if (this.bwChroma.length !== total) this.bwChroma = new Float32Array(total);
+    } else if (this.bwChroma.length > 0) {
+      this.bwChroma = EMPTY_F32;
+    }
+    const maxWH = Math.max(w, h);
+    if (this.bwBloom.length !== maxWH) this.bwBloom = new Float32Array(maxWH);
+    if (this.bwRowTmp.length !== w) this.bwRowTmp = new Float32Array(w);
+    if (this.bwGrainRow.length !== w) this.bwGrainRow = new Float32Array(w);
+    if (needCoarse) {
+      const cw = Math.max(8, (w >> 1) + 2);
+      const ch = Math.max(8, (h >> 1) + 2);
+      if (this.bwCoarseW !== cw || this.bwCoarseH !== ch || this.bwCoarse.length !== cw * ch) {
+        this.bwCoarseW = cw;
+        this.bwCoarseH = ch;
+        this.bwCoarse = new Float32Array(cw * ch);
+      }
+    } else if (this.bwCoarse.length > 0) {
+      this.bwCoarse = EMPTY_F32;
+      this.bwCoarseW = 0;
+      this.bwCoarseH = 0;
+    }
   }
 
   public setSeed(sd0: number) {
@@ -434,14 +505,16 @@ export class SignalDsp {
     const whole = z ? z.seam < 0.001 : false;
 
     const hasLiq = liqA > 0;
-    const liq = this.liqBuf;
     if (hasLiq) {
+      if (this.liqBuf.length !== H) this.liqBuf = new Float32Array(H);
+      const liq = this.liqBuf;
       let v = 0;
       for (let y = 0; y < H; y++) {
         v = (v + (this.rnd() - 0.5) * 0.9) * 0.93;
         liq[y] = v;
       }
     }
+    const liq = this.liqBuf;
 
     let zc = 1;
     let zsn = 0;
@@ -457,8 +530,20 @@ export class SignalDsp {
     const pI = this.pI, pQ = this.pQ, N2 = this.N2;
     const cSig = this.cSig, pComp = this.pComp, mI = this.mI, mQ = this.mQ;
     const tI = this.tI, tQ = this.tQ;
-    const cos3 = this.cos3, sin3 = this.sin3;
-    const buf = this.buf, prevSd = this.prevSd;
+    const cosSc = this.cosSc, sinSc = this.sinSc;
+    const beatOmega = Math.min(2.35, (6.28318530718 * 48.43) / Math.max(1, W));
+    const buf = this.buf;
+    if (ilace === 2) {
+      if (this.prevSd.length !== W * H * 4) {
+        this.prevSd = new Uint8ClampedArray(W * H * 4);
+        this.hasPrevSd = false;
+      }
+    } else if (this.prevSd.length > 0) {
+      this.prevSd = EMPTY_U8;
+      this.hasPrevSd = false;
+    }
+    const prevSd = this.prevSd;
+    const needPrevLine = A.vblend > 0 || (glitchOn && A.dcomp > 0);
     const hasVH = VH.length > 0;
     const hasLN = LN.length > 0;
     const hasSB = SB.length > 0;
@@ -751,15 +836,21 @@ export class SignalDsp {
             }
           }
 
+          // True FCC NTSC Negative-AM / VSB RF Carrier & Non-Coherent Envelope Detector
+          // IRE = 7.5 + 92.5*(Y/255); Carrier Envelope Ac(IRE) = 0.75 - 0.625*(IRE/100)
+          // Envelope detector: v_det = sqrt((Ac + nI)^2 + (m_q + nQ)^2)
           const vsb = A.rfVsb || 0;
+          const rfn = A.rfNoise || 0;
+          const rfi = A.rfImp || 0;
+          const det = A.rfTune || 0;
+
           if (vsb > 0.01) {
             const vsbAl = Math.max(0.35, 1 - vsb * 0.45);
             for (let x = 1; x < W; x++) Y[x] = Y[x - 1] + (Y[x] - Y[x - 1]) * vsbAl;
             T.set(Y.subarray(0, W));
-            this.ringF(T, Y, W, vsb * 0.42, per);
+            this.ringF(T, Y, W, vsb * 0.38, per);
           }
 
-          const det = A.rfTune || 0;
           if (Math.abs(det) > 0.005) {
             const hueRad = (det * 42 * Math.PI) / 180;
             const hc = Math.cos(hueRad);
@@ -782,70 +873,126 @@ export class SignalDsp {
                 prevY = cur;
               }
             }
+            // 920.455 kHz intercarrier sound/subcarrier beat (|4.5 MHz - 3.579545 MHz| = 48.43 cyc/line) via SIN_LUT
             const beatAmp = Math.abs(det) * 20;
-            const beatPh = y * 0.85 + t * 34;
+            const beatStep = beatOmega * RAD_TO_LUT;
+            let beatIdx = (y * 0.85 + t * 34) * RAD_TO_LUT;
             for (let x = 0; x < W; x++) {
-              Y[x] += Math.sin(x * 0.54 + beatPh) * beatAmp;
+              Y[x] += SIN_LUT[(beatIdx | 0) & SIN_MASK] * beatAmp;
+              beatIdx += beatStep;
             }
           }
 
-          const rfn = A.rfNoise || 0;
-          if (rfn > 0.005) {
-            const yn = rfn * 54 * ng;
+          if (vsb > 0.01 || rfn > 0.005 || rfi > 0.005) {
+            const kIre = 92.5 / 255;
+            const kAc = 0.625 / 100;
+            for (let x = 0; x < W; x++) {
+              const ire = 7.5 + Y[x] * kIre;
+              const ac = 0.75 - ire * kAc;
+              T[x] = ac < 0.05 ? 0.05 : ac;
+            }
+
+            // Negative-modulation AM ignition impulses raise RF envelope toward sync tip (+1.0 -> dark streaks)
+            if (rfi > 0.005 && W > 8 && this.rnd() < rfi * 0.28) {
+              const spikes = 1 + ((this.rnd() * 2) | 0);
+              for (let sp = 0; sp < spikes; sp++) {
+                const x0 = (this.rnd() * (W - 6)) | 0;
+                const len = 2 + ((this.rnd() * 12 * sx) | 0);
+                const end = Math.min(W - 3, x0 + len);
+                const depth = 0.34 + this.rnd() * 0.34;
+                for (let x = x0; x < end; x++) {
+                  const env = 1 - (x - x0) / Math.max(1, len);
+                  T[x] = Math.min(1.06, T[x] + depth * (0.48 + 0.52 * env));
+                  I[x] *= 0.35;
+                  Q[x] *= 0.35;
+                }
+                const tailEnd = Math.min(W, end + 3);
+                for (let x = end; x < tailEnd; x++) {
+                  T[x] = Math.max(0.04, T[x] - 0.16 * (1 - (x - end) / 3) * rfi);
+                }
+              }
+            }
+
+            // VSB quadrature residual m_q + RF AWGN non-coherent envelope detector (branchless fast hypot + inline PRNG)
+            const qScale = vsb * 0.52;
+            const hasQ = qScale > 0.001;
+            const rfSigma = rfn * 0.115 * ng;
+            const hasRfNoise = rfSigma > 0.0005;
             const cnRf = rfn * 38 * ng;
+            const kInvDet = 100 / 0.625;
+            const kIreOut = 255 / 92.5;
+            let sd0 = this.seed | 0;
             for (let x = 0; x < W; x++) {
-              const gy = (this.rnd() + this.rnd() + this.rnd() - 1.5) * 1.15;
-              const gi = (this.rnd() + this.rnd() - 1.0) * 1.25;
-              const gq = (this.rnd() + this.rnd() - 1.0) * 1.25;
-              Y[x] += gy * yn;
-              I[x] += gi * cnRf;
-              Q[x] += gq * cnRf;
-            }
-          }
-
-          const rfi = A.rfImp || 0;
-          if (rfi > 0.005 && W > 8 && this.rnd() < rfi * 0.28) {
-            const spikes = 1 + ((this.rnd() * 2) | 0);
-            for (let sp = 0; sp < spikes; sp++) {
-              const x0 = (this.rnd() * (W - 6)) | 0;
-              const len = 2 + ((this.rnd() * 12 * sx) | 0);
-              const end = Math.min(W - 3, x0 + len);
-              const depth = 0.65 + this.rnd() * 0.35;
-              for (let x = x0; x < end; x++) {
-                const env = 1 - (x - x0) / Math.max(1, len);
-                Y[x] *= 1 - depth * (0.5 + 0.5 * env);
-                I[x] *= 0.35;
-                Q[x] *= 0.35;
+              const xm1 = x > 0 ? x - 1 : 0;
+              const xm2 = x > 1 ? x - 2 : xm1;
+              const xp1 = x + 1 < W ? x + 1 : W - 1;
+              const ac = T[x];
+              let mq = hasQ ? qScale * (0.65 * (ac - T[xm1]) + 0.35 * (T[xp1] - T[xm2])) : 0;
+              let ni = 0;
+              if (hasRfNoise) {
+                sd0 = (sd0 + 0x6d2b79f5) | 0;
+                let t1 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
+                t1 = (t1 + Math.imul(t1 ^ (t1 >>> 7), 61 | t1)) ^ t1;
+                const rA = ((t1 ^ (t1 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+                sd0 = (sd0 + 0x6d2b79f5) | 0;
+                let t2 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
+                t2 = (t2 + Math.imul(t2 ^ (t2 >>> 7), 61 | t2)) ^ t2;
+                const rB = ((t2 ^ (t2 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+                sd0 = (sd0 + 0x6d2b79f5) | 0;
+                let t3 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
+                t3 = (t3 + Math.imul(t3 ^ (t3 >>> 7), 61 | t3)) ^ t3;
+                const rC = ((t3 ^ (t3 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+                ni = (rA + rB - 1.0) * 1.414 * rfSigma;
+                mq += (rB + rC - 1.0) * 1.2 * rfSigma;
+                I[x] += (rA - rC) * 1.65 * cnRf;
+                Q[x] += (rC - rB) * 1.65 * cnRf;
               }
-              const tailEnd = Math.min(W, end + 3);
-              for (let x = end; x < tailEnd; x++) {
-                Y[x] = Math.min(255, Y[x] + 68 * (1 - (x - end) / 3) * rfi);
+              const acn = ac + ni;
+              const aa = acn < 0 ? -acn : acn;
+              const am = mq < 0 ? -mq : mq;
+              let vDet: number;
+              if (am === 0) {
+                vDet = aa;
+              } else {
+                const hi = aa > am ? aa : am;
+                const lo = aa > am ? am : aa;
+                vDet = hi + (lo * lo) / (hi + hi + lo * 0.36);
               }
+              const ireOut = (0.75 - vDet) * kInvDet;
+              Y[x] = (ireOut - 7.5) * kIreOut;
             }
+            this.seed = sd0;
           }
         }
 
-        // Step 3 & 4: Composite CVBS multiplexing (bypassed on S-Video / S-VHS Y/C path)
+        // Step 3 & 4: Composite CVBS QAM Multiplexing (f_sc = 3.579545 MHz, Diff Gain/Phase, 2D 1H Comb)
         if (!ycClean && A.comp > 0) {
           const cm = A.comp;
           const cb = y > 0 ? A.comb : 0;
           const ps = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
+          const nlAmt = cm * (0.35 + gen * 0.45);
           for (let x = 0; x < W; x++) {
-            const k = x % 3;
-            cSig[x] = Y[x] + ps * (I[x] * cos3[k] + Q[x] * sin3[k]);
+            const yNorm = Y[x] * 0.00392157;
+            // NTSC Differential Gain & Differential Phase near peak white
+            const dg = 1 - nlAmt * 0.07 * Math.max(0, yNorm - 0.4);
+            const dp = nlAmt * 0.14 * (yNorm - 0.5);
+            const ii = I[x] * dg;
+            const qq = Q[x] * dg;
+            const itx = ii - qq * dp;
+            const qtx = qq + ii * dp;
+            cSig[x] = Y[x] + ps * (itx * cosSc[x] + qtx * sinSc[x]);
           }
           for (let x = 0; x < W; x++) {
             const xm = x > 0 ? x - 1 : 0;
             const xp = x + 1 < W ? x + 1 : W - 1;
-            const k = x % 3;
             const y1 = (cSig[xm] + cSig[x] + cSig[xp]) / 3;
             const y2 = (cSig[x] + pComp[x]) * 0.5;
             T[x] = y1 * (1 - cb) + y2 * cb;
             const cs1 = cSig[x];
             const cs2 = (cSig[x] - pComp[x]) * 0.5;
             const cs = cs1 * (1 - cb) + cs2 * cb;
-            mI[x] = 2 * ps * cs * cos3[k];
-            mQ[x] = 2 * ps * cs * sin3[k];
+            mI[x] = 2 * ps * cs * cosSc[x];
+            mQ[x] = 2 * ps * cs * sinSc[x];
           }
           for (let x = 1; x < W - 1; x++) {
             Y[x] = Y[x] * (1 - cm) + T[x] * cm;
@@ -855,7 +1002,7 @@ export class SignalDsp {
           pComp.set(cSig.subarray(0, W));
         }
 
-        // NTSC Cross-Color Rainbow (high-frequency luma transitions bleeding into chroma subcarrier)
+        // NTSC Cross-Color Rainbow (high-frequency luma transitions bleeding into 3.58MHz chroma subcarrier)
         const ccAmt = A.crossColor || 0;
         if (!ycClean && ccAmt > 0 && W > 3) {
           const psC = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
@@ -866,10 +1013,9 @@ export class SignalDsp {
             const ahf = Math.abs(hf);
             if (ahf > 4) {
               const knee = Math.min(1, (ahf - 4) / 14);
-              const k = x % 3;
               const leak = hf * knee * ccGain * psC;
-              I[x] += leak * cos3[k];
-              Q[x] += leak * sin3[k];
+              I[x] += leak * cosSc[x];
+              Q[x] += leak * sinSc[x];
             }
           }
         }
@@ -1045,14 +1191,28 @@ export class SignalDsp {
         const ln = A.lnoise * gMul * tpSnr * 40 * ng;
         const cn = A.cnoise * gMul * tpSnr * 30 * ng;
         if (ln > 0 || cn > 0) {
+          let sd0 = this.seed | 0;
           for (let x = 0; x < W; x++) {
-            v1 = v1 * 0.6 + (this.rnd() - 0.5) * 0.8;
-            v2 = v2 * 0.8 + (this.rnd() - 0.5) * 0.6;
-            v3 = v3 * 0.8 + (this.rnd() - 0.5) * 0.6;
+            sd0 = (sd0 + 0x6d2b79f5) | 0;
+            let t1 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
+            t1 = (t1 + Math.imul(t1 ^ (t1 >>> 7), 61 | t1)) ^ t1;
+            const r1 = ((t1 ^ (t1 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+            sd0 = (sd0 + 0x6d2b79f5) | 0;
+            let t2 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
+            t2 = (t2 + Math.imul(t2 ^ (t2 >>> 7), 61 | t2)) ^ t2;
+            const r2 = ((t2 ^ (t2 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+            sd0 = (sd0 + 0x6d2b79f5) | 0;
+            let t3 = Math.imul(sd0 ^ (sd0 >>> 15), 1 | sd0);
+            t3 = (t3 + Math.imul(t3 ^ (t3 >>> 7), 61 | t3)) ^ t3;
+            const r3 = ((t3 ^ (t3 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+            v1 = v1 * 0.6 + (r1 - 0.5) * 0.8;
+            v2 = v2 * 0.8 + (r2 - 0.5) * 0.6;
+            v3 = v3 * 0.8 + (r3 - 0.5) * 0.6;
             Y[x] += v1 * ln;
             I[x] += v2 * cn;
             Q[x] += v3 * cn;
           }
+          this.seed = sd0;
         }
 
         // Colored magnetic oxide tape scratches & dropouts
@@ -1139,8 +1299,12 @@ export class SignalDsp {
         }
         if (A.rfint > 0) {
           const rf = A.rfint * 26;
-          const ph = y * 0.92 + t * 26;
-          for (let x = 0; x < W; x++) Y[x] += Math.sin(x * 0.38 + ph) * rf;
+          const rfStep = 0.38 * RAD_TO_LUT;
+          let rfIdx = (y * 0.92 + t * 26) * RAD_TO_LUT;
+          for (let x = 0; x < W; x++) {
+            Y[x] += SIN_LUT[(rfIdx | 0) & SIN_MASK] * rf;
+            rfIdx += rfStep;
+          }
         }
         if (pauseBand > 0) {
           this.mkNoise(W, per, 12, 0);
@@ -1302,9 +1466,11 @@ export class SignalDsp {
         }
       }
 
-      vY.set(Y.subarray(0, W));
-      vI.set(I.subarray(0, W));
-      vQ.set(Q.subarray(0, W));
+      if (needPrevLine) {
+        vY.set(Y.subarray(0, W));
+        vI.set(I.subarray(0, W));
+        vQ.set(Q.subarray(0, W));
+      }
     }
 
     if (ilace === 2) {
@@ -1330,6 +1496,7 @@ export class SignalDsp {
     if ((A.bwOn || 0) > 0.5) {
       this.applyVintageBw(sd, ntscOn || glitchOn || eventsRefHasActive(evs, t), t, frameIdx, A);
     } else {
+      if (this.bwLuma.length > 0) this.releaseBwBuffers();
       this.bwHvSagVal = 0;
     }
 
@@ -1345,17 +1512,6 @@ export class SignalDsp {
   ) {
     const W = this.dw;
     const H = this.dh;
-    const src = hadPriorPass ? this.buf : sd;
-    const buf = this.buf;
-    const bwLuma = this.bwLuma;
-    const bwHi = this.bwHi;
-    const bwLag = this.bwLagBuf;
-    const bwChroma = this.bwChroma;
-    const bwBloom = this.bwBloom;
-    const bwRowTmp = this.bwRowTmp;
-    const bwGrainRow = this.bwGrainRow;
-    const scaleX = W / 320;
-
     const era = Math.round(A.bwEra ?? 1); // 0=40s Iconoscope/Ortho, 1=50s Image Orthicon, 2=60s Vidicon
     const tint = Math.round(A.bwTint ?? 1); // 0=Silver Neutral, 1=P4 (#DCE6F2), 2=Warm Archive, 3=Sepia
     const grainAmt = A.bwGrain ?? 0.52;
@@ -1379,6 +1535,24 @@ export class SignalDsp {
     const contrast = A.bwContrast ?? 1.15;
     const fade = A.bwFade ?? 0.08;
     const vigAmt = A.bwVig ?? 0.35;
+
+    this.ensureBwBuffers(
+      vidLagAmt > 0.01,
+      orthoAmt > 0.01 || halationAmt > 0.01,
+      crawlAmt > 0.01,
+      coarseAmt > 0.01
+    );
+
+    const src = hadPriorPass ? this.buf : sd;
+    const buf = this.buf;
+    const bwLuma = this.bwLuma;
+    const bwHi = this.bwHi;
+    const bwLag = this.bwLagBuf;
+    const bwChroma = this.bwChroma;
+    const bwBloom = this.bwBloom;
+    const bwRowTmp = this.bwRowTmp;
+    const bwGrainRow = this.bwGrainRow;
+    const scaleX = W / 320;
 
     // 1. Sync oscillator drift, gate weave & 60Hz S-deflection
     const wx =
@@ -1411,6 +1585,9 @@ export class SignalDsp {
     const sBendPhase = t * 1.15;
     const hSyncAmp = weaveAmt * 1.4 * scaleX;
 
+    const ilaceBw = Math.round(A.interlace) || 0;
+    const fOddBw = frameIdx & 1;
+
     for (let y = 0; y < H; y++) {
       let sy = y + wy;
       if (sy < 0) sy = 0;
@@ -1418,6 +1595,8 @@ export class SignalDsp {
       const rowOff = sy * W * 4;
       const outRow = y * W;
       const ny = (y + 0.5) * invHalfH - 1;
+      // 2:1 Interlaced P4 phosphor inter-field decay on alternate lines
+      const fieldDecay = ilaceBw > 0 && ((y & 1) ^ fOddBw) !== 0 ? 0.935 : 1.0;
 
       // Relaxation oscillator horizontal phase jitter + 60Hz AC S-deflection
       const rowS = sBendAmp > 0 ? Math.sin((y / H) * 6.2832 + sBendPhase) * sBendAmp : 0;
@@ -1432,7 +1611,7 @@ export class SignalDsp {
         const r = src[p];
         const g = src[p + 1];
         const b = src[p + 2];
-        let lum = wR * r + wG * g + wB * b;
+        let lum = (wR * r + wG * g + wB * b) * fieldDecay;
 
         if (needCrawl) {
           // 3.58MHz color subcarrier amplitude in original signal
@@ -1522,18 +1701,19 @@ export class SignalDsp {
       }
     }
 
-    // Stage C: RF & IF Channel (2.8MHz Low-Pass, Peaking Overshoot/Ringing, Multipath Ghost, 3.58MHz Dot Crawl, 60Hz Hum Bar, Beat, Negative-AM Impulse)
+    // Stage C: RF & IF Channel (2.8MHz Low-Pass, Peaking Overshoot, VSB Negative-AM Envelope Detector, Multipath, 3.58MHz Crawl, 60Hz Hum, Beat)
     const ifAlpha = ifBwAmt > 0.01 ? 1 - Math.min(0.72, ifBwAmt * 0.68) : 1;
     const peakGain = ringAmt * 1.15;
     const ghostDelay = Math.max(2, Math.round(11 * scaleX));
     const ghostScale = ghostAmt * 0.48;
     const fOdd = frameIdx & 1;
+    const cosScBw = this.cosSc;
 
     for (let y = 0; y < H; y++) {
       const row = y * W;
       bwRowTmp.set(bwLuma.subarray(row, row + W));
 
-      // 1) IF 2.8MHz horizontal low-pass (bidirectional so zero spatial phase shift)
+      // 1) IF 2.8MHz horizontal low-pass (zero-phase bidirectional)
       if (ifAlpha < 0.999) {
         let lp = bwRowTmp[0];
         for (let x = 1; x < W; x++) {
@@ -1547,7 +1727,7 @@ export class SignalDsp {
         }
       }
 
-      // 2) Video amplifier peaking-coil overshoot & damped ringing to the right
+      // 2) Video amplifier peaking-coil overshoot & damped ringing
       if (peakGain > 0.01 && W > 3) {
         let ringCarry = 0;
         let prev = bwRowTmp[0];
@@ -1569,53 +1749,85 @@ export class SignalDsp {
         }
       }
 
-      // 4) 3.58MHz color subcarrier dot crawl on pre-color B&W sets
+      // 4) True FCC IRE -> Negative-AM VSB Envelope Detector (quadrature distortion + negative ignition impulse)
+      if (ifBwAmt > 0.02 || impulseAmt > 0.01) {
+        const kIre = 92.5 / 255;
+        const kAc = 0.625 / 100;
+        for (let x = 0; x < W; x++) {
+          const ire = 7.5 + bwLuma[row + x] * kIre;
+          const ac = 0.75 - ire * kAc;
+          bwBloom[x] = ac < 0.05 ? 0.05 : ac;
+        }
+        if (impulseAmt > 0.01 && W > 8 && this.rnd() < impulseAmt * 0.24) {
+          const spikes = 1 + ((this.rnd() * 2) | 0);
+          for (let sp = 0; sp < spikes; sp++) {
+            const x0 = (this.rnd() * (W - 6)) | 0;
+            const len = 2 + ((this.rnd() * 11 * scaleX) | 0);
+            const end = Math.min(W - 3, x0 + len);
+            const depth = 0.34 + this.rnd() * 0.36;
+            for (let x = x0; x < end; x++) {
+              const env = 1 - (x - x0) / Math.max(1, len);
+              bwBloom[x] = Math.min(1.06, bwBloom[x] + depth * (0.48 + 0.52 * env));
+            }
+            const tailEnd = Math.min(W, end + 3);
+            for (let x = end; x < tailEnd; x++) {
+              bwBloom[x] = Math.max(0.04, bwBloom[x] - 0.18 * (1 - (x - end) / 3) * impulseAmt);
+            }
+          }
+        }
+        const qScaleBw = ifBwAmt * 0.42;
+        const hasQBw = qScaleBw > 0.001;
+        const kInvDetBw = 100 / 0.625;
+        const kIreOutBw = 255 / 92.5;
+        for (let x = 0; x < W; x++) {
+          const ac = bwBloom[x];
+          let vDet: number;
+          if (!hasQBw) {
+            vDet = ac < 0 ? -ac : ac;
+          } else {
+            const xm1 = x > 0 ? x - 1 : 0;
+            const xm2 = x > 1 ? x - 2 : xm1;
+            const xp1 = x + 1 < W ? x + 1 : W - 1;
+            const mq = qScaleBw * (0.65 * (ac - bwBloom[xm1]) + 0.35 * (bwBloom[xp1] - bwBloom[xm2]));
+            const aa = ac < 0 ? -ac : ac;
+            const am = mq < 0 ? -mq : mq;
+            const hi = aa > am ? aa : am;
+            const lo = aa > am ? am : aa;
+            vDet = hi + (lo * lo) / (hi + hi + lo * 0.36);
+          }
+          const ireOut = (0.75 - vDet) * kInvDetBw;
+          bwLuma[row + x] = (ireOut - 7.5) * kIreOutBw;
+        }
+      }
+
+      // 5) 3.58MHz color subcarrier dot crawl on pre-color B&W sets
       if (needCrawl) {
-        const phaseShift = ((y & 1) ^ fOdd) * 1.5;
-        const crawlGain = crawlAmt * 0.36;
+        const psBw = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
+        const crawlGain = crawlAmt * 0.36 * psBw;
         for (let x = 0; x < W; x++) {
           const cm = bwChroma[row + x];
-          if (cm > 16) {
-            const pat = ((x + phaseShift) % 3) - 1; // -1, 0, +1 moving grid
-            bwLuma[row + x] += pat * cm * crawlGain;
+          if (cm > 14) {
+            bwLuma[row + x] += cosScBw[x] * cm * crawlGain;
           }
         }
       }
 
-      // 5) 60Hz / 120Hz Power Supply Hum Bars (slow drifting bright/dark horizontal waves)
+      // 6) 60Hz / 120Hz Power Supply Hum Bars (slow drifting bright/dark horizontal waves)
       if (humBarAmt > 0.01) {
-        const humWave = Math.sin((y / H) * 6.2832 * 1.0 - t * 0.85) * 0.7 + Math.sin((y / H) * 12.5664 - t * 1.7) * 0.3;
+        const humWave = Math.sin((y / H) * 6.2832 - t * 0.85) * 0.7 + Math.sin((y / H) * 12.5664 - t * 1.7) * 0.3;
         const humMul = 1 + humBarAmt * 0.16 * humWave;
         for (let x = 0; x < W; x++) bwLuma[row + x] *= humMul;
       }
 
-      // 6) Co-channel Herringbone & 4.5MHz Sound-in-Picture FM buzz
+      // 7) Co-channel Herringbone & 4.5MHz Sound-in-Picture FM buzz via SIN_LUT
       if (rfBeatAmt > 0.01) {
         const beatAmp = rfBeatAmt * 16;
-        const ph = y * 0.72 + t * 5.2;
+        const beatStepBw = 0.44 * RAD_TO_LUT;
+        let phIdx = (y * 0.72 + t * 5.2) * RAD_TO_LUT;
         const buzz = Math.sin(y * 2.15 + t * 44) * rfBeatAmt * 7;
         for (let x = 0; x < W; x++) {
-          bwLuma[row + x] += Math.sin(x * 0.44 + ph) * beatAmp + buzz;
-        }
-      }
-
-      // 7) Negative AM Modulation Impulse Noise (black ignition streaks + white overshoot tail!)
-      if (impulseAmt > 0.01 && this.rnd() < impulseAmt * 0.24) {
-        const spikes = 1 + ((this.rnd() * 2) | 0);
-        for (let sp = 0; sp < spikes; sp++) {
-          const x0 = (this.rnd() * (W - 6)) | 0;
-          const len = 2 + ((this.rnd() * 11 * scaleX) | 0);
-          const end = Math.min(W - 3, x0 + len);
-          const depth = 0.65 + this.rnd() * 0.35;
-          for (let x = x0; x < end; x++) {
-            const env = 1 - (x - x0) / Math.max(1, len);
-            bwLuma[row + x] *= 1 - depth * (0.5 + 0.5 * env);
-          }
-          // Subtle white post-impulse ringing tail right after black RF spike
-          const tailEnd = Math.min(W, end + 3);
-          for (let x = end; x < tailEnd; x++) {
-            bwLuma[row + x] = Math.min(255, bwLuma[row + x] + 75 * (1 - (x - end) / 3) * impulseAmt);
-          }
+          bwLuma[row + x] += SIN_LUT[(phIdx | 0) & SIN_MASK] * beatAmp + buzz;
+          phIdx += beatStepBw;
         }
       }
     }
@@ -1649,11 +1861,13 @@ export class SignalDsp {
     const cgAmp = coarseAmt * 56;
     let avgSum = 0;
 
+    let sdGrain = this.seed | 0;
+    const inv255 = 0.00392157;
     for (let y = 0; y < H; y++) {
       const row = y * W;
       const ny = (y + 0.5) * invHalfH - 1;
       const ny2 = ny * ny;
-      const cyF = (y * 0.5) % (cH - 1.001);
+      const cyF = cH > 1 ? (y * 0.5) % (cH - 1.001) : 0;
       const cy0 = cyF | 0;
       const cfy = cyF - cy0;
       let prevG = 0;
@@ -1670,29 +1884,41 @@ export class SignalDsp {
 
         if (vigAmt > 0) {
           const nx = (x + 0.5) * invHalfW - 1;
-          v *= Math.max(0.22, 1 - vigAmt * 0.42 * (nx * nx + ny2));
+          const vf = 1 - vigAmt * 0.42 * (nx * nx + ny2);
+          v *= vf < 0.22 ? 0.22 : vf;
         }
 
         avgSum += v;
-        const norm = v * 0.00392157;
-        const midW = Math.max(0.26, 1.0 - (norm - 0.46) * (norm - 0.46) * 1.7);
+        const norm = v * inv255;
+        const dMid = norm - 0.46;
+        let midW = 1.0 - dMid * dMid * 1.7;
+        if (midW < 0.26) midW = 0.26;
 
         // Coarse heavy grain clumps ("granito grueso")
         if (cgAmp > 0) {
           const cxF = (x * 0.5) % (cW - 1.001);
           const cx0 = cxF | 0;
           const cfx = cxF - cx0;
-          const c00 = bwCoarse[cy0 * cW + cx0];
-          const c10 = bwCoarse[cy0 * cW + cx0 + 1];
-          const c01 = bwCoarse[(cy0 + 1) * cW + cx0];
-          const c11 = bwCoarse[(cy0 + 1) * cW + cx0 + 1];
+          const cRow0 = cy0 * cW + cx0;
+          const c00 = bwCoarse[cRow0];
+          const c10 = bwCoarse[cRow0 + 1];
+          const c01 = bwCoarse[cRow0 + cW];
+          const c11 = bwCoarse[cRow0 + cW + 1];
           const coarse = (c00 * (1 - cfx) + c10 * cfx) * (1 - cfy) + (c01 * (1 - cfx) + c11 * cfx) * cfy;
           v += coarse * cgAmp * midW;
         }
 
-        // Fine 2D correlated silver/RF grain ("granito")
+        // Fine 2D correlated silver/RF grain ("granito") using inlined Mulberry32 PRNG
         if (gAmp > 0) {
-          const raw = (this.rnd() + this.rnd() - 1) * 1.28;
+          sdGrain = (sdGrain + 0x6d2b79f5) | 0;
+          let t1 = Math.imul(sdGrain ^ (sdGrain >>> 15), 1 | sdGrain);
+          t1 = (t1 + Math.imul(t1 ^ (t1 >>> 7), 61 | t1)) ^ t1;
+          const r1 = ((t1 ^ (t1 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+          sdGrain = (sdGrain + 0x6d2b79f5) | 0;
+          let t2 = Math.imul(sdGrain ^ (sdGrain >>> 15), 1 | sdGrain);
+          t2 = (t2 + Math.imul(t2 ^ (t2 >>> 7), 61 | t2)) ^ t2;
+          const r2 = ((t2 ^ (t2 >>> 14)) >>> 0) * 2.3283064365386963e-10;
+          const raw = (r1 + r2 - 1) * 1.28;
           const clump = raw * 0.58 + prevG * 0.24 + bwGrainRow[x] * 0.18;
           prevG = clump;
           bwGrainRow[x] = clump;
@@ -1702,6 +1928,7 @@ export class SignalDsp {
         bwLuma[row + x] = v < 0 ? 0 : v > 255 ? 255 : v;
       }
     }
+    this.seed = sdGrain;
 
     // Track average luma for CRT HV Regulation Sag (anode voltage drop under high beam current)
     const frameNorm = Math.min(1, Math.max(0, avgSum / Math.max(1, total * 255)));

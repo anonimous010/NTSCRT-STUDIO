@@ -124,6 +124,9 @@ pub struct SignalProcessor {
 
     rk: [f32; 9],
     rk_p: f32,
+    cos_sc: Vec<f32>,
+    sin_sc: Vec<f32>,
+    sin_lut: [f32; 1024],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -189,9 +192,81 @@ impl SignalProcessor {
             scratches: [BwScratch::default(); 10],
             rk: [0.0; 9],
             rk_p: 0.0,
+            cos_sc: Vec::new(),
+            sin_sc: Vec::new(),
+            sin_lut: std::array::from_fn(|i| ((i as f32) * (2.0 * PI / 1024.0)).sin()),
         };
         p.resize(w, h);
         p
+    }
+
+    pub fn release_bw_buffers(&mut self) {
+        self.bw_luma = Vec::new();
+        self.bw_hi = Vec::new();
+        self.bw_lag_buf = Vec::new();
+        self.bw_chroma = Vec::new();
+        self.bw_bloom = Vec::new();
+        self.bw_row_tmp = Vec::new();
+        self.bw_grain_row = Vec::new();
+        self.bw_coarse = Vec::new();
+        self.bw_coarse_w = 0;
+        self.bw_coarse_h = 0;
+        self.has_bw_lag = false;
+    }
+
+    fn ensure_bw_buffers(&mut self, need_lag: bool, need_hi: bool, need_crawl: bool, need_coarse: bool) {
+        let w = self.dw;
+        let h = self.dh;
+        let total = w * h;
+        if self.bw_luma.len() != total {
+            self.bw_luma.resize(total, 0.0);
+        }
+        if need_hi {
+            if self.bw_hi.len() != total {
+                self.bw_hi.resize(total, 0.0);
+            }
+        } else if !self.bw_hi.is_empty() {
+            self.bw_hi = Vec::new();
+        }
+        if need_lag {
+            if self.bw_lag_buf.len() != total {
+                self.bw_lag_buf.resize(total, 0.0);
+                self.has_bw_lag = false;
+            }
+        } else if !self.bw_lag_buf.is_empty() {
+            self.bw_lag_buf = Vec::new();
+            self.has_bw_lag = false;
+        }
+        if need_crawl {
+            if self.bw_chroma.len() != total {
+                self.bw_chroma.resize(total, 0.0);
+            }
+        } else if !self.bw_chroma.is_empty() {
+            self.bw_chroma = Vec::new();
+        }
+        let max_wh = w.max(h);
+        if self.bw_bloom.len() != max_wh {
+            self.bw_bloom.resize(max_wh, 0.0);
+        }
+        if self.bw_row_tmp.len() != w {
+            self.bw_row_tmp.resize(w, 0.0);
+        }
+        if self.bw_grain_row.len() != w {
+            self.bw_grain_row.resize(w, 0.0);
+        }
+        if need_coarse {
+            let cw = ((w >> 1) + 2).max(8);
+            let ch = ((h >> 1) + 2).max(8);
+            if self.bw_coarse_w != cw || self.bw_coarse_h != ch || self.bw_coarse.len() != cw * ch {
+                self.bw_coarse_w = cw;
+                self.bw_coarse_h = ch;
+                self.bw_coarse.resize(cw * ch, 0.0);
+            }
+        } else if !self.bw_coarse.is_empty() {
+            self.bw_coarse = Vec::new();
+            self.bw_coarse_w = 0;
+            self.bw_coarse_h = 0;
+        }
     }
 
     pub fn resize(&mut self, w: usize, h: usize) {
@@ -201,7 +276,7 @@ impl SignalProcessor {
         self.dw = w;
         self.dh = h;
         self.buf.resize(w * h * 4, 255);
-        self.prev_sd.resize(w * h * 4, 0);
+        self.prev_sd = Vec::new();
         self.has_prev_sd = false;
 
         let len = w + 4;
@@ -225,18 +300,26 @@ impl SignalProcessor {
         self.m_q.resize(len, 0.0);
         self.t_i.resize(len, 0.0);
         self.t_q.resize(len, 0.0);
-        self.liq_buf.resize(h, 0.0);
-        self.bw_luma.resize(w * h, 0.0);
-        self.bw_hi.resize(w * h, 0.0);
-        self.bw_lag_buf.resize(w * h, 0.0);
-        self.bw_chroma.resize(w * h, 0.0);
-        self.bw_bloom.resize(w.max(h), 0.0);
-        self.bw_row_tmp.resize(w, 0.0);
-        self.bw_grain_row.resize(w, 0.0);
-        self.bw_coarse_w = ((w >> 1) + 2).max(8);
-        self.bw_coarse_h = ((h >> 1) + 2).max(8);
-        self.bw_coarse.resize(self.bw_coarse_w * self.bw_coarse_h, 0.0);
-        self.has_bw_lag = false;
+
+        self.cos_sc.resize(w, 0.0);
+        self.sin_sc.resize(w, 0.0);
+        let omega_sc = if w > 564 {
+            (6.28318530718 * 188.28) / w as f32
+        } else {
+            2.09439510239
+        };
+        for x in 0..w {
+            let th = omega_sc * x as f32;
+            self.cos_sc[x] = th.cos();
+            self.sin_sc[x] = th.sin();
+        }
+
+        self.liq_buf = Vec::new();
+        self.release_bw_buffers();
+        self.bw_hv_sag_val = 0.0;
+        self.hv_sag_state = 0.0;
+        self.color_hv_sag_val = 0.0;
+        self.color_hv_sag_state = 0.0;
     }
 
     #[inline(always)]
@@ -499,12 +582,27 @@ impl SignalProcessor {
         let whole = z.map_or(false, |zz| zz.seam < 0.001);
 
         if liq_a > 0.0 {
+            if self.liq_buf.len() != h {
+                self.liq_buf.resize(h, 0.0);
+            }
             let mut v = 0.0f32;
             for y in 0..h {
                 v = (v + (self.rnd() - 0.5) * 0.9) * 0.93;
                 self.liq_buf[y] = v;
             }
         }
+
+        if ilace == 2 {
+            let need_bytes = w * h * 4;
+            if self.prev_sd.len() != need_bytes {
+                self.prev_sd.resize(need_bytes, 0);
+                self.has_prev_sd = false;
+            }
+        } else if !self.prev_sd.is_empty() {
+            self.prev_sd = Vec::new();
+            self.has_prev_sd = false;
+        }
+        let need_prev_line = a.vblend > 0.0 || (glitch_on && a.dcomp > 0.0);
 
         let (zc, zsn) = match z {
             Some(zz) => {
@@ -514,8 +612,8 @@ impl SignalProcessor {
             None => (1.0, 0.0),
         };
 
-        let cos3 = [1.0f32, -0.5, -0.5];
-        let sin3 = [0.0f32, 0.8660254, -0.8660254];
+        let beat_omega = ((6.28318530718f32 * 48.43) / w.max(1) as f32).min(2.35);
+        let rad_to_lut = 1024.0f32 / (2.0 * PI);
         let mut ge = 0.0f32;
 
         for y in 0..h {
@@ -839,7 +937,7 @@ impl SignalProcessor {
                             self.y_line[x] = self.y_line[x - 1] + (self.y_line[x] - self.y_line[x - 1]) * vsb_al;
                         }
                         self.t_buf[..w].copy_from_slice(&self.y_line[..w]);
-                        Self::ring_filter(&mut self.rk, &mut self.rk_p, &self.t_buf, &mut self.y_line, w, a.rf_vsb * 0.42, per);
+                        Self::ring_filter(&mut self.rk, &mut self.rk_p, &self.t_buf, &mut self.y_line, w, a.rf_vsb * 0.38, per);
                     }
 
                     if a.rf_tune.abs() > 0.005 {
@@ -868,67 +966,99 @@ impl SignalProcessor {
                             }
                         }
                         let beat_amp = det.abs() * 20.0;
-                        let beat_ph = y as f32 * 0.85 + t * 34.0;
+                        let beat_step = beat_omega * rad_to_lut;
+                        let mut beat_idx = (y as f32 * 0.85 + t * 34.0) * rad_to_lut;
                         for x in 0..w {
-                            self.y_line[x] += (x as f32 * 0.54 + beat_ph).sin() * beat_amp;
+                            self.y_line[x] += self.sin_lut[(beat_idx as i32 as usize) & 1023] * beat_amp;
+                            beat_idx += beat_step;
                         }
                     }
 
-                    if a.rf_noise > 0.005 {
-                        let yn = a.rf_noise * 54.0 * ng;
+                    if a.rf_vsb > 0.01 || a.rf_noise > 0.005 || a.rf_imp > 0.005 {
+                        let k_ire = 92.5f32 / 255.0;
+                        let k_ac = 0.625f32 / 100.0;
+                        for x in 0..w {
+                            let ire = 7.5 + self.y_line[x] * k_ire;
+                            self.t_buf[x] = (0.75 - ire * k_ac).max(0.05);
+                        }
+
+                        if a.rf_imp > 0.005 && w > 8 && self.rnd() < a.rf_imp * 0.28 {
+                            let spikes = 1 + (self.rnd() * 2.0) as usize;
+                            for _ in 0..spikes {
+                                let x0 = (self.rnd() * (w - 6) as f32) as usize;
+                                let len = 2 + (self.rnd() * 12.0 * sx) as usize;
+                                let end = (w - 3).min(x0 + len);
+                                let depth = 0.34 + self.rnd() * 0.34;
+                                for x in x0..end {
+                                    let env = 1.0 - (x - x0) as f32 / (len.max(1) as f32);
+                                    self.t_buf[x] = (self.t_buf[x] + depth * (0.48 + 0.52 * env)).min(1.06);
+                                    self.i_line[x] *= 0.35;
+                                    self.q_line[x] *= 0.35;
+                                }
+                                let tail_end = w.min(end + 3);
+                                for x in end..tail_end {
+                                    self.t_buf[x] = (self.t_buf[x] - 0.16 * (1.0 - (x - end) as f32 / 3.0) * a.rf_imp).max(0.04);
+                                }
+                            }
+                        }
+
+                        let q_scale = a.rf_vsb * 0.52;
+                        let rf_sigma = a.rf_noise * 0.115 * ng;
                         let cn_rf = a.rf_noise * 38.0 * ng;
                         for x in 0..w {
-                            let gy = (self.rnd() + self.rnd() + self.rnd() - 1.5) * 1.15;
-                            let gi = (self.rnd() + self.rnd() - 1.0) * 1.25;
-                            let gq = (self.rnd() + self.rnd() - 1.0) * 1.25;
-                            self.y_line[x] += gy * yn;
-                            self.i_line[x] += gi * cn_rf;
-                            self.q_line[x] += gq * cn_rf;
-                        }
-                    }
-
-                    if a.rf_imp > 0.005 && w > 8 && self.rnd() < a.rf_imp * 0.28 {
-                        let spikes = 1 + (self.rnd() * 2.0) as usize;
-                        for _ in 0..spikes {
-                            let x0 = (self.rnd() * (w - 6) as f32) as usize;
-                            let len = 2 + (self.rnd() * 12.0 * sx) as usize;
-                            let end = (w - 3).min(x0 + len);
-                            let depth = 0.65 + self.rnd() * 0.35;
-                            for x in x0..end {
-                                let env = 1.0 - (x - x0) as f32 / (len.max(1) as f32);
-                                self.y_line[x] *= 1.0 - depth * (0.5 + 0.5 * env);
-                                self.i_line[x] *= 0.35;
-                                self.q_line[x] *= 0.35;
+                            let xm1 = x.saturating_sub(1);
+                            let xm2 = x.saturating_sub(2);
+                            let xp1 = (x + 1).min(w - 1);
+                            let ac = self.t_buf[x];
+                            let mut mq = if q_scale > 0.001 {
+                                q_scale * (0.65 * (ac - self.t_buf[xm1]) + 0.35 * (self.t_buf[xp1] - self.t_buf[xm2]))
+                            } else {
+                                0.0
+                            };
+                            let mut ni = 0.0f32;
+                            if rf_sigma > 0.0005 {
+                                let gi = (self.rnd() + self.rnd() + self.rnd() - 1.5) * 1.15;
+                                let gq = (self.rnd() + self.rnd() + self.rnd() - 1.5) * 1.15;
+                                ni = gi * rf_sigma;
+                                mq += gq * rf_sigma * 0.85;
+                                self.i_line[x] += (self.rnd() + self.rnd() - 1.0) * 1.25 * cn_rf;
+                                self.q_line[x] += (self.rnd() + self.rnd() - 1.0) * 1.25 * cn_rf;
                             }
-                            let tail_end = w.min(end + 3);
-                            for x in end..tail_end {
-                                self.y_line[x] = (self.y_line[x] + 68.0 * (1.0 - (x - end) as f32 / 3.0) * a.rf_imp).min(255.0);
-                            }
+                            let acn = ac + ni;
+                            let v_det = (acn * acn + mq * mq).sqrt();
+                            let ire_out = ((0.75 - v_det) / 0.625) * 100.0;
+                            self.y_line[x] = ((ire_out - 7.5) * 255.0) / 92.5;
                         }
                     }
                 }
 
-                // Step 3 & 4: Composite CVBS multiplexing (bypassed on S-Video / S-VHS Y/C path)
+                // Step 3 & 4: Composite CVBS QAM multiplexing (f_sc = 3.579545 MHz, Diff Gain/Phase, 2D Comb)
                 if !yc_clean && a.comp > 0.0 {
                     let cm = a.comp;
                     let cb = if y > 0 { a.comb } else { 0.0 };
                     let ps = if ((y & 1) ^ f_odd) != 0 { -1.0f32 } else { 1.0f32 };
+                    let nl_amt = cm * (0.35 + gen * 0.45);
                     for x in 0..w {
-                        let k = x % 3;
-                        self.c_sig[x] = self.y_line[x] + ps * (self.i_line[x] * cos3[k] + self.q_line[x] * sin3[k]);
+                        let y_norm = self.y_line[x] * 0.00392157;
+                        let dg = 1.0 - nl_amt * 0.07 * (y_norm - 0.4).max(0.0);
+                        let dp = nl_amt * 0.14 * (y_norm - 0.5);
+                        let ii = self.i_line[x] * dg;
+                        let qq = self.q_line[x] * dg;
+                        let itx = ii - qq * dp;
+                        let qtx = qq + ii * dp;
+                        self.c_sig[x] = self.y_line[x] + ps * (itx * self.cos_sc[x] + qtx * self.sin_sc[x]);
                     }
                     for x in 0..w {
                         let xm = x.saturating_sub(1);
                         let xp = (x + 1).min(w - 1);
-                        let k = x % 3;
                         let y1 = (self.c_sig[xm] + self.c_sig[x] + self.c_sig[xp]) / 3.0;
                         let y2 = (self.c_sig[x] + self.p_comp[x]) * 0.5;
                         self.t_buf[x] = y1 * (1.0 - cb) + y2 * cb;
                         let cs1 = self.c_sig[x];
                         let cs2 = (self.c_sig[x] - self.p_comp[x]) * 0.5;
                         let cs = cs1 * (1.0 - cb) + cs2 * cb;
-                        self.m_i[x] = 2.0 * ps * cs * cos3[k];
-                        self.m_q[x] = 2.0 * ps * cs * sin3[k];
+                        self.m_i[x] = 2.0 * ps * cs * self.cos_sc[x];
+                        self.m_q[x] = 2.0 * ps * cs * self.sin_sc[x];
                     }
                     for x in 1..w.saturating_sub(1) {
                         self.y_line[x] = self.y_line[x] * (1.0 - cm) + self.t_buf[x] * cm;
@@ -947,10 +1077,9 @@ impl SignalProcessor {
                         let ahf = hf.abs();
                         if ahf > 4.0 {
                             let knee = ((ahf - 4.0) / 14.0).min(1.0);
-                            let k = x % 3;
                             let leak = hf * knee * cc_gain * ps_c;
-                            self.i_line[x] += leak * cos3[k];
-                            self.q_line[x] += leak * sin3[k];
+                            self.i_line[x] += leak * self.cos_sc[x];
+                            self.q_line[x] += leak * self.sin_sc[x];
                         }
                     }
                 }
@@ -1446,9 +1575,11 @@ impl SignalProcessor {
                 }
             }
 
-            self.v_y[..w].copy_from_slice(&self.y_line[..w]);
-            self.v_i[..w].copy_from_slice(&self.i_line[..w]);
-            self.v_q[..w].copy_from_slice(&self.q_line[..w]);
+            if need_prev_line {
+                self.v_y[..w].copy_from_slice(&self.y_line[..w]);
+                self.v_i[..w].copy_from_slice(&self.i_line[..w]);
+                self.v_q[..w].copy_from_slice(&self.q_line[..w]);
+            }
         }
 
         if ilace == 2 {
@@ -1477,6 +1608,9 @@ impl SignalProcessor {
             let had_prior = ntsc_on || glitch_on || has_active_ev;
             self.apply_vintage_bw(sd, had_prior, t, frame_idx, a);
         } else {
+            if !self.bw_luma.is_empty() {
+                self.release_bw_buffers();
+            }
             self.bw_hv_sag_val = 0.0;
         }
 
@@ -1514,6 +1648,13 @@ impl SignalProcessor {
         let contrast = a.bw_contrast;
         let fade = a.bw_fade;
         let vig_amt = a.bw_vig;
+
+        self.ensure_bw_buffers(
+            vid_lag_amt > 0.01,
+            ortho_amt > 0.01 || halation_amt > 0.01,
+            crawl_amt > 0.01,
+            coarse_amt > 0.01,
+        );
 
         // 1. Sync oscillator drift, gate weave & 60Hz S-deflection
         let wx = if weave_amt > 0.0 {
@@ -1556,11 +1697,18 @@ impl SignalProcessor {
 
         {
             let src = if had_prior { &self.buf } else { sd };
+            let ilace_bw = a.interlace.round() as i32;
+            let f_odd_bw = (frame_idx & 1) as usize;
             for y in 0..h {
                 let sy = (y as isize + wy).clamp(0, h as isize - 1) as usize;
                 let row_off = sy * w * 4;
                 let out_row = y * w;
                 let ny = (y as f32 + 0.5) * inv_hh - 1.0;
+                let field_decay = if ilace_bw > 0 && ((y & 1) ^ f_odd_bw) != 0 {
+                    0.935f32
+                } else {
+                    1.0f32
+                };
 
                 let row_s = if s_bend_amp > 0.0 {
                     ((y as f32 / h as f32) * 6.2832 + s_bend_phase).sin() * s_bend_amp
@@ -1580,7 +1728,7 @@ impl SignalProcessor {
                     let r = src[p] as f32;
                     let g = src[p + 1] as f32;
                     let b = src[p + 2] as f32;
-                    let mut lum = wr * r + wg * g + wb * b;
+                    let mut lum = (wr * r + wg * g + wb * b) * field_decay;
 
                     if need_crawl {
                         let ci = 0.596 * r - 0.274 * g - 0.322 * b;
@@ -1668,7 +1816,7 @@ impl SignalProcessor {
             }
         }
 
-        // Stage C: RF & IF Channel
+        // Stage C: RF & IF Channel (with FCC IRE Negative-AM VSB Envelope Detector)
         let if_alpha = if if_bw_amt > 0.01 {
             1.0 - (if_bw_amt * 0.68).min(0.72)
         } else {
@@ -1716,14 +1864,54 @@ impl SignalProcessor {
                 }
             }
 
+            if if_bw_amt > 0.02 || impulse_amt > 0.01 {
+                let k_ire = 92.5f32 / 255.0;
+                let k_ac = 0.625f32 / 100.0;
+                for x in 0..w {
+                    let ire = 7.5 + self.bw_luma[row + x] * k_ire;
+                    self.bw_bloom[x] = (0.75 - ire * k_ac).max(0.05);
+                }
+                if impulse_amt > 0.01 && w > 8 && Self::rnd_seed(&mut self.seed) < impulse_amt * 0.24 {
+                    let spikes = 1 + (Self::rnd_seed(&mut self.seed) * 2.0) as usize;
+                    for _ in 0..spikes {
+                        let x0 = (Self::rnd_seed(&mut self.seed) * (w - 6) as f32) as usize;
+                        let len = 2 + (Self::rnd_seed(&mut self.seed) * 11.0 * scale_x) as usize;
+                        let end = (w - 3).min(x0 + len);
+                        let depth = 0.34 + Self::rnd_seed(&mut self.seed) * 0.36;
+                        for x in x0..end {
+                            let env = 1.0 - (x - x0) as f32 / (len.max(1) as f32);
+                            self.bw_bloom[x] = (self.bw_bloom[x] + depth * (0.48 + 0.52 * env)).min(1.06);
+                        }
+                        let tail_end = w.min(end + 3);
+                        for x in end..tail_end {
+                            self.bw_bloom[x] = (self.bw_bloom[x] - 0.18 * (1.0 - (x - end) as f32 / 3.0) * impulse_amt).max(0.04);
+                        }
+                    }
+                }
+                let q_scale_bw = if_bw_amt * 0.42;
+                for x in 0..w {
+                    let xm1 = x.saturating_sub(1);
+                    let xm2 = x.saturating_sub(2);
+                    let xp1 = (x + 1).min(w - 1);
+                    let ac = self.bw_bloom[x];
+                    let mq = if q_scale_bw > 0.001 {
+                        q_scale_bw * (0.65 * (ac - self.bw_bloom[xm1]) + 0.35 * (self.bw_bloom[xp1] - self.bw_bloom[xm2]))
+                    } else {
+                        0.0
+                    };
+                    let v_det = (ac * ac + mq * mq).sqrt();
+                    let ire_out = ((0.75 - v_det) / 0.625) * 100.0;
+                    self.bw_luma[row + x] = ((ire_out - 7.5) * 255.0) / 92.5;
+                }
+            }
+
             if need_crawl {
-                let phase_shift = ((y & 1) ^ f_odd) as f32 * 1.5;
-                let crawl_gain = crawl_amt * 0.36;
+                let ps_bw = if ((y & 1) ^ f_odd) != 0 { -1.0f32 } else { 1.0f32 };
+                let crawl_gain = crawl_amt * 0.36 * ps_bw;
                 for x in 0..w {
                     let cm = self.bw_chroma[row + x];
-                    if cm > 16.0 {
-                        let pat = ((x as f32 + phase_shift) % 3.0) - 1.0;
-                        self.bw_luma[row + x] += pat * cm * crawl_gain;
+                    if cm > 14.0 {
+                        self.bw_luma[row + x] += self.cos_sc[x] * cm * crawl_gain;
                     }
                 }
             }
@@ -1739,29 +1927,12 @@ impl SignalProcessor {
 
             if rf_beat_amt > 0.01 {
                 let beat_amp = rf_beat_amt * 16.0;
-                let ph = y as f32 * 0.72 + t * 5.2;
+                let beat_step = 0.44f32 * (1024.0f32 / (2.0 * PI));
+                let mut ph_idx = (y as f32 * 0.72 + t * 5.2) * (1024.0f32 / (2.0 * PI));
                 let buzz = (y as f32 * 2.15 + t * 44.0).sin() * rf_beat_amt * 7.0;
                 for x in 0..w {
-                    self.bw_luma[row + x] += (x as f32 * 0.44 + ph).sin() * beat_amp + buzz;
-                }
-            }
-
-            if impulse_amt > 0.01 && w > 8 && Self::rnd_seed(&mut self.seed) < impulse_amt * 0.24 {
-                let spikes = 1 + (Self::rnd_seed(&mut self.seed) * 2.0) as usize;
-                for _ in 0..spikes {
-                    let x0 = (Self::rnd_seed(&mut self.seed) * (w - 6) as f32) as usize;
-                    let len = 2 + (Self::rnd_seed(&mut self.seed) * 11.0 * scale_x) as usize;
-                    let end = (w - 3).min(x0 + len);
-                    let depth = 0.65 + Self::rnd_seed(&mut self.seed) * 0.35;
-                    for x in x0..end {
-                        let env = 1.0 - (x - x0) as f32 / (len.max(1) as f32);
-                        self.bw_luma[row + x] *= 1.0 - depth * (0.5 + 0.5 * env);
-                    }
-                    let tail_end = w.min(end + 3);
-                    for x in end..tail_end {
-                        let nv = self.bw_luma[row + x] + 75.0 * (1.0 - (x - end) as f32 / 3.0) * impulse_amt;
-                        self.bw_luma[row + x] = nv.min(255.0);
-                    }
+                    self.bw_luma[row + x] += self.sin_lut[(ph_idx as i32 as usize) & 1023] * beat_amp + buzz;
+                    ph_idx += beat_step;
                 }
             }
         }
@@ -2108,5 +2279,51 @@ mod tests {
                 .sum()
         };
         assert!(chroma_energy(&out_b) < chroma_energy(&out_a));
+    }
+
+    #[test]
+    fn high_res_ntsc_188_cycle_qam_and_bw_ire_vsb_behave_validly() {
+        // 1) 640x32 full-width active line QAM (188.28 cycles/line) + diff phase/gain + 920 kHz beat
+        let w = 640;
+        let h = 32;
+        let mut src_color = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                src_color[i] = if x < w / 2 { 240 } else { 40 };
+                src_color[i + 1] = 190;
+                src_color[i + 2] = if x < w / 2 { 50 } else { 230 };
+            }
+        }
+        let mut ntsc_params = NtscrtParams::default();
+        ntsc_params.rf_on = 1.0;
+        ntsc_params.rf_vsb = 0.65;
+        ntsc_params.rf_noise = 0.25;
+        ntsc_params.rf_imp = 0.35;
+        ntsc_params.sound_beat = 0.5;
+        ntsc_params.comp = 0.85;
+        ntsc_params.diff_phase = 0.7;
+
+        let mut proc_hi = SignalProcessor::new(w, h);
+        let out_hi = proc_hi.process_frame(&src_color, 0.3, 1, 2026, &ntsc_params, &[], true, false);
+        assert_eq!(out_hi.len(), w * h * 4);
+        assert!(out_hi.chunks_exact(4).all(|px| px[3] == 255));
+
+        // 2) Vintage B&W FCC IRE negative-AM VSB envelope + 2:1 interlaced P4 field persistence
+        let mut bw_params = NtscrtParams::default();
+        bw_params.bw_on = 1.0;
+        bw_params.bw_era = 2.0;
+        bw_params.bw_if_bw = 0.75;
+        bw_params.bw_impulse = 0.65;
+        bw_params.bw_dot_crawl = 0.6;
+        bw_params.bw_tint = 1.0;
+        bw_params.interlace = 2.0;
+
+        let mut proc_bw = SignalProcessor::new(w, h);
+        let f1 = proc_bw.process_frame(&src_color, 0.0, 1, 4242, &bw_params, &[], true, true).to_vec();
+        let f2 = proc_bw.process_frame(&src_color, 0.0167, 2, 4242, &bw_params, &[], true, true).to_vec();
+        assert_eq!(f1.len(), w * h * 4);
+        assert_eq!(f2.len(), w * h * 4);
+        assert_ne!(f1, f2);
     }
 }

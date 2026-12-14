@@ -231,6 +231,121 @@ void main() {
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
+// Single-pass zero-FBO CRT shader for Pentium 4 / low-VRAM integrated GPUs
+const FS_CRT_LITE = `#version 300 es
+precision mediump float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uTex;
+uniform sampler2D uRaw;
+uniform vec2 uInSize;
+uniform vec2 uOutSize;
+uniform float uScale;
+uniform float uCurve;
+uniform float uVig;
+uniform float uConv;
+uniform float uScan;
+uniform float uMask;
+uniform int uMaskT;
+uniform float uGlow;
+uniform float uWarm;
+uniform float uCbri;
+uniform int uMono;
+uniform float uHvSag;
+uniform float uBezel;
+uniform float uCmp;
+uniform int uCrtOn;
+
+vec3 sampleHorizLite(float fx, float yrNorm) {
+  float fl = floor(fx);
+  float x0 = clamp(fl, 0.0, uInSize.x - 1.0);
+  float x1 = min(x0 + 1.0, uInSize.x - 1.0);
+  float ax = (fx < 0.0 || fx >= uInSize.x - 1.0) ? 0.0 : (fx - fl);
+  vec3 c0 = texelFetch(uTex, ivec2(int(x0), int(yrNorm)), 0).rgb;
+  vec3 c1 = texelFetch(uTex, ivec2(int(x1), int(yrNorm)), 0).rgb;
+  return mix(c0, c1, ax);
+}
+
+void main() {
+  float ox = floor(gl_FragCoord.x);
+  float oy = uOutSize.y - 1.0 - floor(gl_FragCoord.y);
+  vec2 uvTop = vec2((ox + 0.5) / uOutSize.x, (oy + 0.5) / uOutSize.y);
+
+  vec3 col;
+  if (uCrtOn == 1) {
+    float u = uvTop.x * 2.0 - 1.0;
+    float v = uvTop.y * 2.0 - 1.0;
+    float sagScale = (uHvSag > 0.0) ? (1.0 / (1.0 + uHvSag)) : 1.0;
+    float uu = (uCurve > 0.0 ? u * (1.0 + v * v * uCurve) : u) * sagScale;
+    float vv = (uCurve > 0.0 ? v * (1.0 + u * u * uCurve) : v) * sagScale;
+
+    if (uu < -1.0 || uu > 1.0 || vv < -1.0 || vv > 1.0) {
+      col = vec3(0.0);
+    } else {
+      float fx = (uu + 1.0) * 0.5 * uInSize.x - 0.5;
+      float fyRaw = (vv + 1.0) * 0.5 * uInSize.y;
+      float yr = clamp(floor(fyRaw), 0.0, uInSize.y - 1.0);
+      float sPos = fyRaw - 0.5 / uScale;
+      float dy = sPos - floor(sPos + 0.5);
+      float vig = 1.0 - uVig * (u * u + v * v) * 0.35;
+
+      if (uMono == 0 && uConv > 0.0) {
+        float sh = uConv * (0.35 + 0.65 * min(1.0, length(vec2(u, v))));
+        col.r = sampleHorizLite(fx - sh, yr).r;
+        col.g = sampleHorizLite(fx, yr).g;
+        col.b = sampleHorizLite(fx + sh, yr).b;
+      } else {
+        col = sampleHorizLite(fx, yr);
+      }
+
+      if (uMono == 0) {
+        col.r *= (1.0 + uWarm * 0.14);
+        col.b *= (1.0 - uWarm * 0.16);
+      }
+
+      float lum = clamp(dot(col, vec3(0.3, 0.59, 0.11)), 0.0, 1.0);
+      float kk = 6.0 / (1.0 + (uGlow * 2.5 + uHvSag * 3.0) * lum);
+      float scanW = 1.0 - uScan + uScan * exp(-(dy * dy) * kk);
+
+      int oyI = int(oy);
+      int xI = int(ox);
+      float effMask = (uMono == 1) ? 0.0 : uMask;
+      int rowOff = (uMaskT == 1) ? (((oyI & 3) >= 2) ? 1 : 0) : ((uMaskT == 2) ? (oyI & 1) : 0);
+      float br = uCbri * (1.0 + uHvSag * 0.35) * (1.0 + uScan * 0.38) / max(0.05, 1.0 - effMask * 0.48);
+      int mx = (uMaskT == 3) ? ((xI >> 1) % 3) : ((xI + rowOff) % 3);
+      float m1 = 1.0 - effMask;
+      vec3 maskMul = (uMono == 1)
+        ? vec3(1.0)
+        : vec3(mx == 0 ? 1.0 : m1, mx == 1 ? 1.0 : m1, mx == 2 ? 1.0 : m1);
+
+      col = col * (scanW * vig * br) * maskMul;
+
+      if (uBezel > 0.0) {
+        float m = min(uOutSize.x, uOutSize.y);
+        float pad = uBezel * m * 0.015;
+        float rad = uBezel * m * 0.14;
+        vec2 p = vec2(uvTop.x * uOutSize.x, uvTop.y * uOutSize.y);
+        vec2 halfBox = uOutSize * 0.5 - vec2(pad + rad);
+        vec2 q = abs(p - uOutSize * 0.5) - max(halfBox, vec2(0.0));
+        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+        col *= 1.0 - smoothstep(-1.0, 0.5, dist);
+      }
+    }
+  } else {
+    col = texture(uTex, uvTop).rgb;
+  }
+
+  if (uCmp > 0.0) {
+    float splitX = uOutSize.x * uCmp;
+    float px = uvTop.x * uOutSize.x;
+    if (px < splitX) col = texture(uRaw, uvTop).rgb;
+    if (abs(px - splitX) <= 1.0) col = vec3(1.0);
+  }
+
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
   const s = gl.createShader(type)!;
   gl.shaderSource(s, src);
@@ -274,6 +389,7 @@ export class WebGLCrtRenderer {
   private vao: WebGLVertexArrayObject | null = null;
 
   private progCrt!: WebGLProgram;
+  private progCrtLite!: WebGLProgram;
   private progMul!: WebGLProgram;
   private progCopy!: WebGLProgram;
   private progPersist!: WebGLProgram;
@@ -293,7 +409,13 @@ export class WebGLCrtRenderer {
   private fboBl1: TargetFbo | null = null;
   private fboBl2: TargetFbo | null = null;
 
+  // Persistent reusable 2D fallback surface (zero per-frame canvas/ImageData allocations)
+  private tmp2dCanvas: HTMLCanvasElement | null = null;
+  private tmp2dCtx: CanvasRenderingContext2D | null = null;
+  private tmp2dImg: ImageData | null = null;
+
   private uCrt: Record<string, WebGLUniformLocation | null> = {};
+  private uCrtLite: Record<string, WebGLUniformLocation | null> = {};
   private uMulTex: WebGLUniformLocation | null = null;
   private uCopyTex: WebGLUniformLocation | null = null;
   private uPersist: Record<string, WebGLUniformLocation | null> = {};
@@ -308,7 +430,7 @@ export class WebGLCrtRenderer {
       antialias: false,
       depth: false,
       stencil: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     });
 
@@ -318,7 +440,7 @@ export class WebGLCrtRenderer {
       this.initGL(gl);
     } else {
       this.isWebGL2 = false;
-      this.fallback2d = canvas.getContext('2d');
+      this.fallback2d = canvas.getContext('2d', { alpha: false });
     }
   }
 
@@ -327,6 +449,7 @@ export class WebGLCrtRenderer {
     gl.bindVertexArray(this.vao);
 
     this.progCrt = createProgram(gl, VS, FS_CRT);
+    this.progCrtLite = createProgram(gl, VS_FB, FS_CRT_LITE);
     this.progMul = createProgram(gl, VS_FB, FS_BLOOM_MUL);
     this.progCopy = createProgram(gl, VS_FB, FS_COPY);
     this.progPersist = createProgram(gl, VS_FB, FS_PERSIST);
@@ -337,6 +460,13 @@ export class WebGLCrtRenderer {
       'uConv', 'uScan', 'uMask', 'uMaskT', 'uGlow', 'uWarm', 'uCbri', 'uMono', 'uHvSag', 'uCornerBlur',
     ]) {
       this.uCrt[name] = gl.getUniformLocation(this.progCrt, name);
+    }
+    for (const name of [
+      'uTex', 'uRaw', 'uInSize', 'uOutSize', 'uScale', 'uCurve', 'uVig',
+      'uConv', 'uScan', 'uMask', 'uMaskT', 'uGlow', 'uWarm', 'uCbri', 'uMono', 'uHvSag',
+      'uBezel', 'uCmp', 'uCrtOn',
+    ]) {
+      this.uCrtLite[name] = gl.getUniformLocation(this.progCrtLite, name);
     }
     this.uMulTex = gl.getUniformLocation(this.progMul, 'uTex');
     this.uCopyTex = gl.getUniformLocation(this.progCopy, 'uTex');
@@ -351,8 +481,6 @@ export class WebGLCrtRenderer {
 
     this.texProc = this.makeTex(gl, gl.NEAREST);
     this.texRaw = this.makeTex(gl, gl.NEAREST);
-    this.fboBl1 = this.makeFbo(gl, 128, 96, gl.LINEAR);
-    this.fboBl2 = this.makeFbo(gl, 48, 36, gl.LINEAR);
   }
 
   private makeTex(gl: WebGL2RenderingContext, filter: number): WebGLTexture {
@@ -427,6 +555,15 @@ export class WebGLCrtRenderer {
     this.hasPersistFrame = false;
   }
 
+  private releaseHeavyFbos(gl: WebGL2RenderingContext) {
+    this.fboCrt = this.deleteFbo(gl, this.fboCrt);
+    this.fboPersistA = this.deleteFbo(gl, this.fboPersistA);
+    this.fboPersistB = this.deleteFbo(gl, this.fboPersistB);
+    this.fboBl1 = this.deleteFbo(gl, this.fboBl1);
+    this.fboBl2 = this.deleteFbo(gl, this.fboBl2);
+    this.hasPersistFrame = false;
+  }
+
   public render(
     processedPixels: Uint8ClampedArray | HTMLCanvasElement,
     rawCanvas: HTMLCanvasElement | null,
@@ -436,7 +573,8 @@ export class WebGLCrtRenderer {
     A: ParamMap,
     crtOn: boolean,
     bypass: boolean,
-    hvSag = 0
+    hvSag = 0,
+    liteMode = false
   ) {
     const ow = dw * scale;
     const oh = dh * scale;
@@ -470,6 +608,38 @@ export class WebGLCrtRenderer {
     }
 
     const useCrt = !bypass && crtOn;
+
+    // Single-pass zero-FBO path for Pentium 4 / 2GB RAM / low-VRAM GPUs
+    if (liteMode) {
+      if (this.fboCrt || this.fboPersistA || this.fboBl1) {
+        this.releaseHeavyFbos(gl);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, ow, oh);
+      gl.useProgram(this.progCrtLite);
+      gl.uniform1i(this.uCrtLite.uTex, 0);
+      gl.uniform1i(this.uCrtLite.uRaw, 3);
+      gl.uniform2f(this.uCrtLite.uInSize, dw, dh);
+      gl.uniform2f(this.uCrtLite.uOutSize, ow, oh);
+      gl.uniform1f(this.uCrtLite.uScale, scale);
+      gl.uniform1f(this.uCrtLite.uCurve, A.curve || 0);
+      gl.uniform1f(this.uCrtLite.uVig, A.vig || 0);
+      gl.uniform1f(this.uCrtLite.uConv, A.conv || 0);
+      gl.uniform1f(this.uCrtLite.uScan, A.scan || 0);
+      gl.uniform1f(this.uCrtLite.uMask, A.mask || 0);
+      gl.uniform1i(this.uCrtLite.uMaskT, Math.round(A.maskT) || 0);
+      gl.uniform1f(this.uCrtLite.uGlow, A.glow || 0);
+      gl.uniform1f(this.uCrtLite.uWarm, A.warm || 0);
+      gl.uniform1f(this.uCrtLite.uCbri, A.cbri ?? 1.1);
+      gl.uniform1i(this.uCrtLite.uMono, A.bwOn > 0.5 && (A.bwPureCrt ?? 1) > 0.5 ? 1 : 0);
+      gl.uniform1f(this.uCrtLite.uHvSag, hvSag);
+      gl.uniform1f(this.uCrtLite.uBezel, A.bezel || 0);
+      gl.uniform1f(this.uCrtLite.uCmp, cmp);
+      gl.uniform1i(this.uCrtLite.uCrtOn, useCrt ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return;
+    }
+
     if (useCrt) {
       this.ensureCrtFbo(gl, ow, oh);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboCrt!.fbo);
@@ -529,7 +699,9 @@ export class WebGLCrtRenderer {
       }
 
       const bloom = A.bloom || 0;
-      if (bloom > 0 && this.fboBl1 && this.fboBl2) {
+      if (bloom > 0) {
+        if (!this.fboBl1) this.fboBl1 = this.makeFbo(gl, 128, 96, gl.LINEAR);
+        if (!this.fboBl2) this.fboBl2 = this.makeFbo(gl, 48, 36, gl.LINEAR);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBl1.fbo);
         gl.viewport(0, 0, this.fboBl1.w, this.fboBl1.h);
         gl.useProgram(this.progMul);
@@ -564,7 +736,7 @@ export class WebGLCrtRenderer {
       }
       gl.uniform1i(this.uComp.uRaw, 3);
       gl.uniform2f(this.uComp.uOutSize, ow, oh);
-      gl.uniform1f(this.uComp.uBloom, A.bloom || 0);
+      gl.uniform1f(this.uComp.uBloom, bloom);
       gl.uniform1f(this.uComp.uGlare, A.glare || 0);
       gl.uniform1f(this.uComp.uBezel, A.bezel || 0);
       gl.uniform1f(this.uComp.uCmp, cmp);
@@ -596,7 +768,7 @@ export class WebGLCrtRenderer {
     ow: number,
     oh: number,
     A: ParamMap,
-    _crtOn: boolean,
+    crtOn: boolean,
     bypass: boolean
   ) {
     const ctx = this.fallback2d;
@@ -605,12 +777,29 @@ export class WebGLCrtRenderer {
     if (processedPixels instanceof HTMLCanvasElement) {
       ctx.drawImage(processedPixels, 0, 0, ow, oh);
     } else {
-      const tmp = document.createElement('canvas');
-      tmp.width = dw;
-      tmp.height = dh;
-      const tctx = tmp.getContext('2d')!;
-      tctx.putImageData(new ImageData(new Uint8ClampedArray(processedPixels), dw, dh), 0, 0);
-      ctx.drawImage(tmp, 0, 0, ow, oh);
+      if (!this.tmp2dCanvas) {
+        this.tmp2dCanvas = document.createElement('canvas');
+        this.tmp2dCtx = this.tmp2dCanvas.getContext('2d');
+      }
+      if (this.tmp2dCanvas.width !== dw || this.tmp2dCanvas.height !== dh) {
+        this.tmp2dCanvas.width = dw;
+        this.tmp2dCanvas.height = dh;
+        this.tmp2dImg = null;
+      }
+      if (this.tmp2dCtx) {
+        if (!this.tmp2dImg) this.tmp2dImg = this.tmp2dCtx.createImageData(dw, dh);
+        this.tmp2dImg.data.set(processedPixels);
+        this.tmp2dCtx.putImageData(this.tmp2dImg, 0, 0);
+        ctx.drawImage(this.tmp2dCanvas, 0, 0, ow, oh);
+      }
+    }
+    if (!bypass && crtOn && (A.scan || 0) > 0.12 && oh >= dh * 2) {
+      // Lightweight 2D scanline pass for legacy non-WebGL2 GPUs
+      ctx.fillStyle = `rgba(0,0,0,${Math.min(0.45, (A.scan || 0) * 0.42)})`;
+      const stepY = Math.max(2, Math.round(oh / dh));
+      for (let y = 1; y < oh; y += stepY) {
+        ctx.fillRect(0, y, ow, 1);
+      }
     }
     if (!bypass && A.cmp > 0 && rawCanvas) {
       ctx.save();
@@ -625,16 +814,16 @@ export class WebGLCrtRenderer {
   }
 
   public dispose() {
+    this.tmp2dCanvas = null;
+    this.tmp2dCtx = null;
+    this.tmp2dImg = null;
     const gl = this.gl;
     if (!gl) return;
-    this.fboCrt = this.deleteFbo(gl, this.fboCrt);
-    this.fboPersistA = this.deleteFbo(gl, this.fboPersistA);
-    this.fboPersistB = this.deleteFbo(gl, this.fboPersistB);
-    this.fboBl1 = this.deleteFbo(gl, this.fboBl1);
-    this.fboBl2 = this.deleteFbo(gl, this.fboBl2);
+    this.releaseHeavyFbos(gl);
     gl.deleteTexture(this.texProc);
     gl.deleteTexture(this.texRaw);
     gl.deleteProgram(this.progCrt);
+    gl.deleteProgram(this.progCrtLite);
     gl.deleteProgram(this.progMul);
     gl.deleteProgram(this.progCopy);
     gl.deleteProgram(this.progPersist);

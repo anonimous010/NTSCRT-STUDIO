@@ -103,13 +103,19 @@ export function muxWebM(o: {
       )
     );
   }
-  const all = [...vch.map((c) => ({ ...c, tn: 1 })), ...(ach || []).map((c) => ({ ...c, tn: 2 }))].sort(
-    (a, b) => a.ts - b.ts || a.tn - b.tn
-  );
+  const all: (EncodedChunk & { tn: number })[] = new Array(vch.length + (ach ? ach.length : 0));
+  let ai = 0;
+  for (let i = 0; i < vch.length; i++) all[ai++] = { ...vch[i], tn: 1 };
+  if (ach) {
+    for (let i = 0; i < ach.length; i++) all[ai++] = { ...ach[i], tn: 2 };
+  }
+  all.sort((a, b) => a.ts - b.ts || a.tn - b.tn);
+
   const cl: Uint8Array[] = [];
   let cur: Uint8Array[] | null = null;
   let c0 = 0;
-  for (const c of all) {
+  for (let idx = 0; idx < all.length; idx++) {
+    const c = all[idx];
     const ms = Math.round(c.ts / 1000);
     if (!cur || ms - c0 >= 2000 || (c.tn === 1 && c.key && ms - c0 >= 1000)) {
       if (cur) cl.push(EB(0x1f43b675, EB(0xe7, uint(c0)), ...cur));
@@ -120,7 +126,31 @@ export function muxWebM(o: {
     cur.push(EB(0xa3, [0x80 | c.tn, (rel >> 8) & 255, rel & 255, c.key ? 0x80 : 0], c.data));
   }
   if (cur) cl.push(EB(0x1f43b675, EB(0xe7, uint(c0)), ...cur));
-  return cat([hdr, EB(0x18538067, info, EB(0x1654ae6b, ...tr), ...cl)]);
+  const trAndCl = new Array<Uint8Array>(1 + cl.length);
+  trAndCl[0] = EB(0x1654ae6b, ...tr);
+  for (let i = 0; i < cl.length; i++) trAndCl[i + 1] = cl[i];
+  // Build Segment (0x18538067) directly without spread stack limits
+  let segPayloadLen = info.length;
+  for (let i = 0; i < trAndCl.length; i++) segPayloadLen += trAndCl[i].length;
+  const segHdr = idb(0x18538067);
+  const segSize = Uint8Array.from([
+    1, 0, 0, 0,
+    (segPayloadLen >>> 24) & 255,
+    (segPayloadLen >>> 16) & 255,
+    (segPayloadLen >>> 8) & 255,
+    segPayloadLen & 255,
+  ]);
+  const out = new Uint8Array(hdr.length + segHdr.length + segSize.length + segPayloadLen);
+  let p = 0;
+  out.set(hdr, p); p += hdr.length;
+  out.set(segHdr, p); p += segHdr.length;
+  out.set(segSize, p); p += segSize.length;
+  out.set(info, p); p += info.length;
+  for (let i = 0; i < trAndCl.length; i++) {
+    out.set(trAndCl[i], p);
+    p += trAndCl[i].length;
+  }
+  return out;
 }
 
 const u32 = (n: number): number[] => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
@@ -165,16 +195,45 @@ export function muxMP4(o: {
   const at = hasA ? tbl(ach, sr, (1024 * 1e6) / sr) : null;
   const durMs = Math.round(Math.max(vt.dur / 90, at ? (at.dur * 1000) / sr : 0));
   const ftyp = bx('ftyp', str('isom'), u32(512), str('isom'), str('iso2'), str('avc1'), str('mp41'));
-  const vsz = vch.reduce((a, c) => a + c.data.length, 0);
+  let vsz = 0;
+  for (let i = 0; i < vch.length; i++) vsz += vch[i].data.length;
+
+  const makeStts = (st: [number, number][]): Uint8Array => {
+    const b = new Uint8Array(4 + st.length * 8);
+    const dv = new DataView(b.buffer);
+    dv.setUint32(0, st.length);
+    for (let i = 0; i < st.length; i++) {
+      dv.setUint32(4 + i * 8, st[i][0]);
+      dv.setUint32(8 + i * 8, st[i][1]);
+    }
+    return fb('stts', 0, 0, b);
+  };
+
+  const makeStss = (keys: number[]): Uint8Array => {
+    const b = new Uint8Array(4 + keys.length * 4);
+    const dv = new DataView(b.buffer);
+    dv.setUint32(0, keys.length);
+    for (let i = 0; i < keys.length; i++) dv.setUint32(4 + i * 4, keys[i]);
+    return fb('stss', 0, 0, b);
+  };
+
+  const makeStsz = (ch: EncodedChunk[]): Uint8Array => {
+    const b = new Uint8Array(8 + ch.length * 4);
+    const dv = new DataView(b.buffer);
+    dv.setUint32(0, 0);
+    dv.setUint32(4, ch.length);
+    for (let i = 0; i < ch.length; i++) dv.setUint32(8 + i * 4, ch[i].data.length);
+    return fb('stsz', 0, 0, b);
+  };
 
   const stbl = (en: Uint8Array, t: { st: [number, number][] }, ch: EncodedChunk[], off: number, keys: number[] | null) =>
     bx(
       'stbl',
       fb('stsd', 0, 0, u32(1), en),
-      fb('stts', 0, 0, u32(t.st.length), ...t.st.flatMap((s) => [u32(s[0]), u32(s[1])])),
-      ...(keys ? [fb('stss', 0, 0, u32(keys.length), ...keys.map((k) => u32(k)))] : []),
+      makeStts(t.st),
+      ...(keys ? [makeStss(keys)] : []),
       fb('stsc', 0, 0, u32(1), u32(1), u32(ch.length), u32(1)),
-      fb('stsz', 0, 0, u32(0), u32(ch.length), ...ch.map((c) => u32(c.data.length))),
+      makeStsz(ch),
       fb('stco', 0, 0, u32(1), u32(off))
     );
   const dinf = bx('dinf', fb('dref', 0, 0, u32(1), fb('url ', 0, 1)));
@@ -204,6 +263,9 @@ export function muxMP4(o: {
       )
     );
 
+  const keys: number[] = [];
+  for (let i = 0; i < vch.length; i++) if (vch[i].key) keys.push(i + 1);
+
   const build = (ov: number, oa: number) => {
     const avc = bx(
       'avc1',
@@ -219,7 +281,6 @@ export function muxMP4(o: {
       [0, 0x18, 0xff, 0xff],
       bx('avcC', vdesc)
     );
-    const keys = vch.map((c, i) => (c.key ? i + 1 : 0)).filter(Boolean);
     const vtr = trak(
       1,
       90000,

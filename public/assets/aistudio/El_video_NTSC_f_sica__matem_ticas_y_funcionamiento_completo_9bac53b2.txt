@@ -1,0 +1,434 @@
+El video NTSC: física, matemáticas y funcionamiento completo
+
+Preparado por Claude · 14 de diciembre de 2026
+
+1. La idea central: convertir una imagen en una sola señal
+
+Una imagen en movimiento depende de tres variables: posición horizontal x, posición vertical y, y tiempo t. A eso se le suma el color. Un cable o una onda de radio, en cambio, solo entrega un voltaje que cambia en el tiempo, v(t). Todo el sistema NTSC es la respuesta a una pregunta: ¿cómo meter una función L(x, y, t, color) dentro de v(t) y luego reconstruirla?
+
+La solución tiene cinco partes:
+
+1. Muestrear el tiempo en cuadros y campos.
+2. Muestrear la vertical en líneas.
+3. Recorrer cada línea de forma continua, sin píxeles.
+4. Interrumpir la imagen periódicamente para insertar señales de sincronismo.
+5. Esconder el color en una subportadora dentro del mismo ancho de banda del brillo.
+
+Si llamamos H a la duración de una línea, la señal durante la parte visible de la línea n es aproximadamente:
+
+v(t) ≈ Y( x = k·(t − n·H − t0),  y = y_n )
+
+donde k es la velocidad horizontal del barrido y t0 es el tiempo que se gasta en el borrado. El tiempo se convierte en espacio.
+
+2. Un poco de historia
+
+NTSC significa National Television System Committee. El comité eligió 525 líneas como compromiso entre las 441 que usaba RCA y las propuestas de entre 605 y 800 líneas. La FCC autorizó las emisiones comerciales en blanco y negro en 1941.
+
+En diciembre de 1953 se aprobó el color compatible: los televisores antiguos en blanco y negro podían seguir mostrando los programas nuevos. Esa exigencia de compatibilidad explica casi todas las rarezas numéricas del sistema, como los 29,97 cuadros por segundo. En Estados Unidos, la mayoría de las emisoras apagaron la señal analógica en 2009.
+
+Conviene separar dos cosas. NTSC es, en sentido estricto, el método de color. La norma M define las 525 líneas, los canales de 6 MHz y la transmisión. La combinación se llama NTSC-M, y es la que usó Colombia.
+
+3. El barrido: cómo se dibuja la imagen
+
+3.1 La trama
+
+En un tubo de rayos catódicos (TRC) un haz de electrones recorre la pantalla de izquierda a derecha y de arriba hacia abajo. La cámara hace exactamente el mismo recorrido sobre la escena. Si ambos van sincronizados, lo que la cámara lee en un punto aparece en el mismo punto del televisor.
+
+La posición del haz se puede modelar con dos funciones diente de sierra:
+
+x(t) = W · frac(f_H · t)
+y(t) = Alto · frac(f_V · t)
+
+donde frac() es la parte fraccionaria, W el ancho de la pantalla, f_H la frecuencia de línea y f_V la de campo. En la práctica el retorno no es instantáneo: cada diente de sierra tiene una subida lenta (dibujo) y una bajada rápida (retrazado).
+
+3.2 Entrelazado
+
+Cada cuadro de 525 líneas se divide en dos campos de 262,5 líneas. Un campo dibuja las líneas alternas y el siguiente rellena los huecos. Así se actualiza la pantalla casi 60 veces por segundo, para reducir el parpadeo, gastando el ancho de banda de 30 imágenes completas.
+
+La media línea es el truco. Como cada campo dura un número entero más un medio de líneas, el segundo campo empieza desplazado horizontalmente media línea. Mientras tanto el haz baja de forma continua, así que sus líneas caen justo entre las del primero. No hace falta ningún circuito extra para entrelazar: lo produce la aritmética.
+
+De las 525 líneas, unas 480 a 486 llevan imagen. Las demás pertenecen al borrado vertical.
+
+3.3 Por qué 525
+
+Los primeros equipos obtenían la frecuencia de campo dividiendo un oscilador que trabajaba al doble de la frecuencia de línea:
+
+f_V = 2·f_H / 525
+
+Los divisores de tubos de vacío solo eran fiables para factores pequeños, e impares en este caso:
+
+525 = 3 × 5 × 5 × 7
+625 = 5 × 5 × 5 × 5   (sistemas europeos)
+
+4. Los números mágicos del color
+
+En blanco y negro: 30 cuadros por segundo, 525 líneas, f_H = 30 × 525 = 15 750 Hz. El sonido iba en una portadora 4,5 MHz por encima de la del video.
+
+Al añadir color, los ingenieros impusieron dos condiciones.
+
+Condición 1. La portadora de sonido debe ser un múltiplo entero de la frecuencia de línea. No se podía mover el sonido sin dañar los televisores existentes, así que se ajustó la línea:
+
+4 500 000 / 15 750 ≈ 285,71  →  se elige 286
+f_H = 4 500 000 / 286 = 15 734,266 Hz
+
+Condición 2. La subportadora de color debe ser un múltiplo impar de la mitad de la frecuencia de línea:
+
+f_sc = (455 / 2) · f_H = 3 579 545,45 Hz = 315/88 MHz
+
+De aquí sale todo lo demás:
+
+| Magnitud | Cálculo | Valor |
+| Frecuencia de línea | 4,5 MHz / 286 | 15 734,27 Hz |
+| Duración de línea H | 1 / f_H | 63,556 µs |
+| Frecuencia de campo | f_H / 262,5 = 60 000/1001 | 59,94 Hz |
+| Frecuencia de cuadro | f_H / 525 = 30 000/1001 | 29,97 Hz |
+| Ciclos de color por línea | 455 / 2 | 227,5 |
+| Batido sonido − color | 4,5 MHz − f_sc = (117/2)·f_H | 920,45 kHz |
+
+El batido entre sonido y color también queda en un múltiplo impar de f_H/2. Eso hace que su patrón de puntos se invierta de una línea a otra y el ojo casi lo cancele.
+
+5. La señal en voltios: anatomía de una línea
+
+El video compuesto estándar mide 1 voltio pico a pico sobre 75 ohmios. Se usa la unidad IRE, con 140 IRE = 1 V, o sea 1 IRE ≈ 7,14 mV.
+
+| Nivel | IRE | Voltaje respecto al borrado |
+| Blanco | +100 | +714 mV |
+| Negro (EE. UU. y Colombia) | +7,5 | +54 mV |
+| Borrado | 0 | 0 mV |
+| Punta de sincronismo | −40 | −286 mV |
+
+Una línea completa, en orden:
+
+| Tramo | Duración aproximada | Función |
+| Pórtico anterior | 1,5 µs | Deja que la señal se asiente antes del pulso |
+| Sincronismo horizontal | 4,7 µs | Ordena volver al inicio de línea |
+| Pórtico posterior | 4,7 µs | Retorno del haz, salva de color y referencia de nivel |
+| Video activo | 52,6 µs | La imagen visible |
+
+IRE
+100 |                    ____/\___      ___
+    |                   /         \____/   \
+7,5 |                  /      video activo  \
+  0 |___        /\/\/\_|                     |___
+    |   |      | salva |
+-40 |   |______|
+       sincronismo
+
+6. Cómo y por qué se interrumpe la señal
+
+La imagen no es continua en la señal. Se corta a propósito dos tipos de veces.
+
+6.1 Borrado horizontal
+
+Dura unos 10,9 µs de cada 63,556 µs, cerca del 17 %. El voltaje baja al nivel de borrado, el haz se apaga y vuelve al lado izquierdo. Dentro de ese hueco va el pulso de sincronismo, que es "más negro que el negro". Como ningún contenido de imagen llega a ese nivel, un simple comparador de voltaje puede separarlo:
+
+sync(t) = 1  si v(t) < −20 IRE
+sync(t) = 0  en otro caso
+
+6.2 Borrado vertical
+
+Al final de cada campo se interrumpen unas 20 líneas (cerca de 1,3 ms). Sus primeras 9 líneas tienen una estructura especial:
+
+1. 6 pulsos preecualizadores, cortos, cada media línea (3 líneas en total).
+2. 6 pulsos anchos de sincronismo vertical, con pequeñas muescas llamadas serraciones (3 líneas).
+3. 6 pulsos posecualizadores (3 líneas).
+
+Algunas fuentes, incluido el artículo de Wikipedia sobre televisión analógica, dan otros recuentos. El patrón de 6, 6 y 6 es el habitual de la norma M.
+
+¿Para qué tanto detalle? El receptor distingue los dos sincronismos por su duración, usando filtros RC:
+
+Diferenciador (pasa altas):  detecta cada flanco → sincronismo horizontal
+Integrador (pasa bajas):     Vc(t) = V·(1 − e^(−t/RC))
+
+Un pulso de 4,7 µs apenas carga el condensador del integrador. Los pulsos anchos, seguidos, lo cargan hasta superar el umbral y disparan el retorno vertical. Las serraciones mantienen flancos para que el oscilador horizontal no pierda el ritmo. Los pulsos ecualizadores hacen que el condensador llegue en las mismas condiciones en ambos campos, pese a la media línea de diferencia. Si no, el entrelazado saldría mal.
+
+Las líneas libres del borrado vertical se aprovecharon después para señales de prueba, códigos de tiempo y subtítulos (la famosa línea 21).
+
+6.3 El enganche de fase
+
+El televisor no obedece cada pulso a ciegas, porque el ruido crearía falsos disparos. Usa un lazo de enganche de fase (PLL): un oscilador propio que se corrige lentamente.
+
+e(t) = φ_entrada(t) − φ_oscilador(t)
+f_osc(t) = f_0 + K · [e(t) filtrado]
+
+Funciona como un volante de inercia: si se pierde un pulso, el oscilador sigue girando.
+
+7. La física de la cámara y de la pantalla
+
+7.1 De luz a voltaje
+
+En la cámara, la óptica forma la imagen sobre un sensor (un tubo fotoconductor o, más tarde, un CCD). Los fotones liberan carga:
+
+E_fotón = h·f = h·c / λ
+
+Para luz verde de 550 nm son unos 2,25 eV. La carga acumulada es proporcional a la luz recibida, y al leerla punto por punto se obtiene una corriente.
+
+7.2 El haz de electrones
+
+En el televisor un cátodo caliente emite electrones que se aceleran con unos 25 000 V. Su energía cinética es eV = 25 keV. Con la corrección relativista:
+
+γ = 1 + eV/(m·c²) = 1 + 25/511 = 1,049
+v = c·√(1 − 1/γ²) ≈ 9,0 × 10⁷ m/s  (30 % de la luz)
+
+Las bobinas de deflexión los desvían con la fuerza de Lorentz:
+
+F = q·(v × B)
+radio de la trayectoria:  r = p / (e·B)
+ángulo de desviación:     sen θ = e·B·L / p
+
+Para desviar 45° en una región de L = 5 cm hace falta un campo de unos 7,6 mT. El campo magnético no cambia la rapidez del electrón, solo su dirección.
+
+Para que la desviación crezca de forma uniforme, la corriente en la bobina debe ser una rampa. Como en una bobina V = L·di/dt, un voltaje casi constante produce esa rampa. En el retorno, la bobina y un condensador oscilan medio ciclo:
+
+t_retorno ≈ π·√(L·C)
+
+El cambio brusco de corriente genera un pico de voltaje que el transformador flyback eleva para alimentar el propio tubo.
+
+El punto luminoso cruza una pantalla de 50 cm en 52,6 µs: unos 9,5 km/s. En cada instante solo hay un punto excitado. La imagen completa existe gracias a la persistencia del fósforo y de la visión.
+
+7.3 Gamma
+
+La luz que emite un TRC no es proporcional al voltaje:
+
+L ∝ V^γ      con γ ≈ 2,2 a 2,5
+
+Por eso la cámara precompensa con V' = L^(1/2,2). Las señales con apóstrofo (R', G', B', Y') están corregidas en gamma. Además, esto reparte el ruido de una forma menos visible en las zonas oscuras.
+
+8. Matemáticas del color
+
+8.1 Luminancia y diferencias de color
+
+De las tres señales de la cámara se forma el brillo:
+
+Y' = 0,299·R' + 0,587·G' + 0,114·B'
+
+El verde pesa más porque el ojo es más sensible a él. (El artículo de Wikipedia sobre NTSC escribe 0,229 para el rojo; es una errata, ya que los tres coeficientes deben sumar 1.)
+
+Luego se forman dos diferencias de color, escaladas para no sobremodular el transmisor:
+
+U = 0,492·(B' − Y')
+V = 0,877·(R' − Y')
+
+NTSC gira estos ejes 33° para obtener I y Q:
+
+I = V·cos 33° − U·sen 33°
+Q = V·sen 33° + U·cos 33°
+
+En forma matricial:
+
+| Y |   | 0,299   0,587   0,114 |   | R |
+| I | = | 0,596  −0,274  −0,322 | · | G |
+| Q |   | 0,211  −0,523   0,312 |   | B |
+
+Si la imagen es gris (R = G = B), entonces I = Q = 0 y el color desaparece solo.
+
+El eje I va del naranja al cian, donde el ojo distingue más detalle, y recibe unos 1,3 a 1,5 MHz. El eje Q recibe unos 0,4 a 0,5 MHz.
+
+8.2 Modulación en cuadratura
+
+Las dos señales viajan sobre la misma frecuencia, desfasadas 90°. Con ω = 2π·f_sc:
+
+s(t) = Y'(t) + Q(t)·sen(ωt + 33°) + I(t)·cos(ωt + 33°)
+
+equivalente:
+s(t) = Y'(t) + U(t)·sen ωt + V(t)·cos ωt
+
+(A esto se suman el sincronismo, el borrado y el pedestal de 7,5 IRE.)
+
+La parte de color puede escribirse como una sola onda:
+
+C(t) = A·sen(ωt + φ)
+A = √(U² + V²)      → saturación (junto con Y)
+φ = atan2(V, U)     → tono
+
+La amplitud indica cuán intenso es el color y la fase indica cuál es.
+
+8.3 La salva de color
+
+La subportadora se suprime al modular, así que el receptor necesita una referencia. En el pórtico posterior de cada línea se envían unos 8 a 10 ciclos de 3,579545 MHz, de 40 IRE pico a pico y fase 180° (eje −U). Un oscilador de cristal se engancha a esa muestra.
+
+8.4 Ejemplo: las barras de color al 75 %
+
+| Color | R, G, B | Y | U | V | Amplitud | Fase |
+| Amarillo | 0,75 · 0,75 · 0 | 0,665 | −0,327 | +0,075 | 0,336 | 167° |
+| Cian | 0 · 0,75 · 0,75 | 0,526 | +0,110 | −0,461 | 0,474 | 283° |
+| Verde | 0 · 0,75 · 0 | 0,440 | −0,217 | −0,386 | 0,443 | 241° |
+| Magenta | 0,75 · 0 · 0,75 | 0,311 | +0,217 | +0,386 | 0,443 | 61° |
+| Rojo | 0,75 · 0 · 0 | 0,224 | −0,110 | +0,461 | 0,474 | 103° |
+| Azul | 0 · 0 · 0,75 | 0,086 | +0,327 | −0,075 | 0,336 | 347° |
+
+Los valores están normalizados (1 = blanco) y sin pedestal. Para pasar la luminancia a IRE: IRE = 7,5 + 92,5·Y.
+
+8.5 Demodulación síncrona
+
+El receptor multiplica el color por la referencia recuperada:
+
+C(t)·2·sen ωt = (U·sen ωt + V·cos ωt)·2·sen ωt
+              = U − U·cos 2ωt + V·sen 2ωt
+
+Un filtro pasa bajas elimina los términos de 7,16 MHz y queda U. Multiplicando por 2·cos ωt queda V.
+
+Si la referencia tiene un error de fase ε:
+
+U_recibida = U·cos ε + V·sen ε
+V_recibida = V·cos ε − U·sen ε
+
+Es una rotación de todos los colores: la piel se ve verdosa o rojiza. Por eso los televisores NTSC traen control de matiz. PAL invierte la fase de V en líneas alternas para que estos errores se cancelen al promediar.
+
+Al final se recupera el color:
+
+R' = Y' + V/0,877
+B' = Y' + U/0,492
+G' = (Y' − 0,299·R' − 0,114·B') / 0,587
+
+9. El espectro: cómo caben brillo y color juntos
+
+9.1 Análisis de Fourier
+
+Una señal que se repitiera exactamente en cada línea solo tendría frecuencias múltiplos de f_H:
+
+v(t) = Σ c_n · e^(j·2π·n·f_H·t)
+
+Como las líneas vecinas se parecen mucho, la energía del brillo real se agrupa alrededor de n·f_H, con huecos entre grupo y grupo.
+
+La subportadora está en 227,5·f_H, así que los grupos del color caen en (n + ½)·f_H: justo en los huecos. Se entrelazan en frecuencia como los dientes de dos peines.
+
+brillo:  |     |     |     |     |
+color:      :     :     :     :
+         n·f_H  (n+½)·f_H
+
+9.2 El filtro peine
+
+En 227,5 ciclos por línea sobra medio ciclo: el color llega invertido en la línea siguiente. Si dos líneas a y b tienen contenido casi igual:
+
+a = Y + C
+b = Y − C
+Y = (a + b) / 2
+C = (a − b) / 2
+
+Basta una memoria de una línea para separar ambos. Cuando las líneas son distintas, la separación falla y aparecen puntos colgantes. En camisas de rayas finas el brillo se confunde con color y surge un arcoíris (color cruzado).
+
+Como cada cuadro tiene 227,5 × 525 = 119 437,5 ciclos, la fase solo se repite cada dos cuadros: la secuencia de 4 campos.
+
+9.3 Ancho de banda y resolución
+
+Un ciclo de señal puede dibujar un par de puntos, uno claro y uno oscuro:
+
+elementos por línea = 2 · B · T_activo = 2 × 4,2 MHz × 52,6 µs ≈ 442
+
+Referidos a una altura de pantalla (formato 4:3): 442 × 3/4 ≈ 331 líneas de televisión, unas 80 por cada MHz. En vertical, con un factor de Kell cercano a 0,7, las 483 líneas activas rinden unas 340. La resolución queda bastante equilibrada.
+
+Para el eje Q, con 0,5 MHz, solo caben unos 50 elementos de color por línea. El ojo casi no lo nota.
+
+10. La transmisión por radio
+
+10.1 Modulación de amplitud negativa
+
+p(t) = A(t)·cos(2π·f_v·t)
+A(t) / A_máx = 75 % − 0,625 % × IRE(t)
+
+| Parte de la señal | IRE | Portadora |
+| Punta de sincronismo | −40 | 100 % |
+| Borrado | 0 | 75 % |
+| Negro | 7,5 | 70 % |
+| Blanco | 100 | 12,5 % |
+
+Se llama negativa porque más brillo significa menos potencia. Así el sincronismo recibe la máxima potencia y resiste mejor, y los chispazos de ruido se ven como puntos negros, menos molestos.
+
+10.2 El canal de 6 MHz
+
+| Elemento | Posición desde el borde inferior |
+| Banda lateral vestigial | 0 a 1,25 MHz |
+| Portadora de video | 1,25 MHz |
+| Subportadora de color | 4,83 MHz |
+| Portadora de audio | 5,75 MHz |
+
+La AM normal duplica el ancho de banda (8,4 MHz para un video de 4,2 MHz). Por eso se transmite completa la banda superior y solo un vestigio de la inferior. En el canal 3 (60 a 66 MHz) el video está en 61,25 MHz y el audio en 65,75 MHz.
+
+10.3 El sonido
+
+El audio va en frecuencia modulada:
+
+a(t) = A·cos( 2π·f_a·t + 2π·Δf·∫ m(τ) dτ )     Δf = 25 kHz
+Ancho de banda (regla de Carson) ≈ 2·(25 + 15) = 80 kHz
+
+10.4 Antena y receptor
+
+La longitud de onda es λ = c/f. Para 61,25 MHz son 4,9 m, así que un dipolo de media onda mide unos 2,4 m.
+
+El receptor superheterodino mezcla la señal con un oscilador local:
+
+cos a · cos b = ½·[cos(a − b) + cos(a + b)]
+
+Conserva la diferencia: el video queda en 45,75 MHz de frecuencia intermedia, el color en 42,17 MHz y el audio en 41,25 MHz. Después se detecta la envolvente, se separan sincronismo, brillo, color y sonido, y cada uno va a su circuito.
+
+Antena → Sintonizador → FI → Detector de video ┬→ Brillo ──────────┐
+                                               ├→ Color → U, V ────┼→ Matriz RGB → TRC
+                                               ├→ Sincronismo → Bobinas
+                                               └→ 4,5 MHz FM → Parlante
+
+11. Cuando la señal se daña: interrupciones e interferencias
+
+| Lo que se ve | Causa física |
+| Nieve | Señal débil; domina el ruido térmico |
+| Imagen doble (fantasma) | La onda llega también rebotada y con retardo |
+| Imagen que rueda hacia arriba o abajo | Se perdió el sincronismo vertical |
+| Franjas diagonales y imagen rasgada | Se perdió el sincronismo horizontal |
+| Barras o tramas finas | Otra señal de radio cercana en frecuencia |
+| Puntos blancos y negros a ráfagas | Chispas de motores o interruptores |
+| Sin color | Salva débil o perdida |
+| Zumbido en el sonido | El video se cuela en el canal de audio |
+
+El ruido térmico tiene potencia:
+
+N = k·T·B
+
+Para B = 4,2 MHz a temperatura ambiente son unos −108 dBm, antes de sumar el ruido del propio receptor. Como el ruido es aleatorio, cada punto de la pantalla recibe un brillo al azar.
+
+En los fantasmas, un rebote que recorre 300 m más llega 1 µs tarde. En una pantalla de 50 cm eso desplaza la copia:
+
+Δx = (1 µs / 52,6 µs) × 50 cm ≈ 9,5 mm
+
+La señal analógica se degrada poco a poco. La digital, en cambio, se ve bien hasta cierto umbral y luego se corta.
+
+12. Del cine a la televisión y al mundo digital
+
+12.1 La cadencia 3:2
+
+El cine va a 24 cuadros por segundo y la televisión a casi 60 campos. La película se frena un 0,1 % (23,976) y sus cuadros se reparten alternando 2 y 3 campos:
+
+Cuadros de cine:   A     B       C     D
+Campos:            A A   B B B   C C   D D D
+4 cuadros → 10 campos
+23,976 × 10/4 = 59,94
+
+12.2 Digitalización
+
+Al digitalizar video compuesto se suele muestrear a cuatro veces la subportadora:
+
+f_s = 4 × f_sc = 14,318 MHz
+muestras por línea = 4 × 227,5 = 910
+
+El teorema de Nyquist exige más de 8,4 MHz, así que sobra margen. Los DVD de la región usan en cambio 720 × 480 con componentes separadas: conservan las 480 líneas y los 29,97 cuadros, pero ya no llevan subportadora.
+
+13. Resumen de cifras
+
+| Parámetro | Valor |
+| Líneas totales / visibles | 525 / unas 483 |
+| Cuadros / campos por segundo | 29,97 / 59,94 |
+| Frecuencia de línea | 15 734,27 Hz |
+| Línea total / activa | 63,56 / 52,6 µs |
+| Ancho de banda de video | 4,2 MHz |
+| Subportadora de color | 3,579545 MHz |
+| Portadora de sonido | 4,5 MHz sobre la de video |
+| Canal | 6 MHz |
+| Formato | 4:3 |
+
+El artículo de Wikipedia sobre NTSC lista 64, 52 y 12 µs para línea, parte activa y borrado. Las dos cifras de línea y borrado corresponden a los sistemas de 625 líneas; para NTSC son unos 63,6 y 10,9 µs.
+
+Fuentes
+
+- Wikipedia: NTSC
+- Wikipedia: Televisión analógica
+
+Los enlaces de la UOC y de ScienceDirect no permitieron el acceso, así que no se usaron. Las fórmulas, los cálculos y varios valores técnicos provienen de conocimiento general de la norma, no de esas dos páginas.

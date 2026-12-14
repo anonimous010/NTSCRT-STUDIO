@@ -203,8 +203,11 @@ export class AudioEngine {
     if (this.mg) this.mg.gain.value = m ? 0 : 1.04;
   }
 
-  public async decodeFile(file: File): Promise<boolean> {
-    if (!this.actx) return false;
+  public async decodeFile(file: File, maxBytes = 220 * 1024 * 1024): Promise<boolean> {
+    if (!this.actx || file.size > maxBytes) {
+      this.abuf = null;
+      return false;
+    }
     try {
       this.abuf = await this.actx.decodeAudioData(await file.arrayBuffer());
       return true;

@@ -36,6 +36,15 @@ import { RustWasmAccelerator } from './engine/wasmBridge';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const BASE_PARAMS = createBaseParams();
 
+const detectLowSpecHardware = (): boolean => {
+  if (typeof navigator === 'undefined') return false;
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const mem = nav.deviceMemory;
+  const cores = navigator.hardwareConcurrency;
+  return (mem !== undefined && mem <= 2) || (cores !== undefined && cores <= 2);
+};
+const INITIAL_LOW_SPEC = detectLowSpecHardware();
+
 type SourceMode = 'demo' | 'image' | 'video';
 
 export default function App() {
@@ -47,7 +56,7 @@ export default function App() {
   const playBtnRef = useRef<HTMLButtonElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
 
-  // Mutable engine state (kept in refs for 0-React-rerender 60fps playback)
+  // Mutable engine state (kept in refs for 0-React-rerender playback)
   const paramsRef = useRef<ParamMap>({ ...BASE_PARAMS });
   const keysRef = useRef<KeyframeMap>({});
   const eventsRef = useRef<TimelineEvent[]>([]);
@@ -62,11 +71,12 @@ export default function App() {
   const animRef = useRef(true);
   const bypassRef = useRef(false);
   const eqRef = useRef(false);
+  const p4ModeRef = useRef(INITIAL_LOW_SPEC);
   const fcRef = useRef(0);
   const xbusyRef = useRef(false);
   const xstopRef = useRef(false);
 
-  // Offscreen canvases (kept at DW x DH for minimal RAM on 4GB systems)
+  // Offscreen canvases (kept at DW x DH for minimal RAM on 2GB systems)
   const dsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dsCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const postCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -91,6 +101,7 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const [animOn, setAnimOn] = useState(true);
   const [bwOnUi, setBwOnUi] = useState(false);
+  const [p4Mode, setP4Mode] = useState(INITIAL_LOW_SPEC);
   const [bypassOn, setBypassOn] = useState(false);
   const [stepOn, setStepOn] = useState(false);
   const [loopOn, setLoopOn] = useState(true);
@@ -101,15 +112,17 @@ export default function App() {
   const [crtVal, setCrtVal] = useState('');
   const [customText, setCustomText] = useState('REC // CH-03');
 
-  const [xq, setXq] = useState(1);
-  const [xfps, setXfps] = useState(30);
+  const [xq, setXq] = useState(INITIAL_LOW_SPEC ? 0 : 2);
+  const [xfps, setXfps] = useState(INITIAL_LOW_SPEC ? 24 : 30);
   const [xfmt, setXfmt] = useState<ExportFormatId>('auto');
-  const [xqual, setXqual] = useState(1);
+  const [xqual, setXqual] = useState(INITIAL_LOW_SPEC ? 0 : 1);
 
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [statusText, setStatusText] = useState(
-    'GPU-accelerated CRT + hardware VideoEncoder export. Asks where to save before/on export.'
+    INITIAL_LOW_SPEC
+      ? 'P4 / 2GB RAM Lite Mode active (1-pass CRT, 30fps preview, lazy buffers).'
+      : 'GPU-accelerated CRT + hardware VideoEncoder export. Asks where to save before/on export.'
   );
   const [exportResult, setExportResult] = useState<{ blob: Blob; ext: string } | null>(null);
   const [modalContent, setModalContent] = useState<
@@ -236,10 +249,11 @@ export default function App() {
   };
 
   /* ---- Source capture directly at even DW x DH (guarantees zero-copy VideoFrame!) ---- */
-  const setupSize = (A?: ParamMap) => {
+  const setupSize = (A?: ParamMap, isExport = false) => {
     const { w: W, h: H } = srcDimRef.current;
     const cr = A ? Math.round(A.crop) : paramsRef.current.crop;
-    const dh = A ? A.dh : paramsRef.current.dh;
+    const rawDh = A ? A.dh : paramsRef.current.dh;
+    const dh = !isExport && p4ModeRef.current ? Math.min(rawDh, 160) : rawDh;
     const ar = [W / H, 4 / 3, 1, 16 / 9, 3 / 4][cr] || W / H;
     const h = Math.max(16, (dh | 0) & ~1);
     const w = Math.max(16, Math.round(h * ar) & ~1);
@@ -380,7 +394,7 @@ export default function App() {
     ctx.restore();
   };
 
-  const produce = (t: number, A: ParamMap, S: number, sd0: number, frameIdx = 0) => {
+  const produce = (t: number, A: ParamMap, S: number, sd0: number, frameIdx = 0, isExport = false) => {
     const dsp = dspRef.current;
     const ds = dsCanvasRef.current;
     const dsx = dsCtxRef.current;
@@ -390,9 +404,10 @@ export default function App() {
     const byp = bypassRef.current;
     dsp.setSeed(sd0);
     const fz = !byp && paramsRef.current.glitchOn && A.stutter > 0 && dsp.rnd() < A.stutter * 0.4;
-    const { cw, ch, W, H } = setupSize(A);
+    const { cw, ch, W, H } = setupSize(A, isExport);
     const DW = dsp.dw;
     const DH = dsp.dh;
+    const liteMode = p4ModeRef.current;
 
     if (!fz) {
       dsx.imageSmoothingEnabled = (Math.round(A.samp) || 0) === 1;
@@ -412,7 +427,7 @@ export default function App() {
     }
 
     if (byp) {
-      crt.render(ds, null, DW, DH, S, A, false, true);
+      crt.render(ds, null, DW, DH, S, A, false, true, 0, liteMode);
       return;
     }
 
@@ -505,14 +520,14 @@ export default function App() {
           processed = post;
         }
       }
-      crt.render(processed, A.cmp > 0 ? ds : null, DW, DH, S, A, crtOn, false, hvSag);
+      crt.render(processed, A.cmp > 0 ? ds : null, DW, DH, S, A, crtOn, false, hvSag, liteMode);
       return;
     } else {
       if (txtActive && !txtBurn) drawCustomText(dsx, t, A, DW, DH);
       processed = ds;
     }
 
-    crt.render(processed, A.cmp > 0 ? ds : null, DW, DH, S, A, crtOn, false);
+    crt.render(processed, A.cmp > 0 ? ds : null, DW, DH, S, A, crtOn, false, 0, liteMode);
   };
 
   /* ---- Main animation & video-frame synced loop ---- */
@@ -552,7 +567,8 @@ export default function App() {
     const tick = (ts: number) => {
       rafId = requestAnimationFrame(tick);
       if (xbusyRef.current) return;
-      if (ts - last < 16) return;
+      const minFrameMs = p4ModeRef.current ? 33 : 16;
+      if (ts - last < minFrameMs) return;
       const dt = Math.min(0.1, (ts - last) / 1000);
       last = ts;
 
@@ -601,7 +617,8 @@ export default function App() {
       hasNewVideoFrame = false;
 
       const t = tl.t;
-      if (!((uic++) & 3)) {
+      const uiMask = p4ModeRef.current ? 7 : 3;
+      if (!((uic++) & uiMask)) {
         const K = keysRef.current;
         for (const k in K) {
           const inp = inputRefs.current[k];
@@ -623,10 +640,12 @@ export default function App() {
         updateKeyBtnClasses();
       }
 
-      setupSize(A);
+      setupSize(A, false);
       const fId = animRef.current ? ++fcRef.current : 0;
-      const scale = Math.max(2, Math.round((A.pq ? 960 : 640) / dspRef.current.dw));
-      produce(t, A, scale, fId * 7919 + 7, fId);
+      const maxPrevScale = p4ModeRef.current ? 2 : 4;
+      const targetPrevW = p4ModeRef.current ? 480 : A.pq ? 960 : 640;
+      const scale = Math.min(maxPrevScale, Math.max(2, Math.round(targetPrevW / dspRef.current.dw)));
+      produce(t, A, scale, fId * 7919 + 7, fId, false);
       fitPreview();
     };
 
@@ -683,7 +702,8 @@ export default function App() {
             setStatusText('Tap ▶ to start playback with sound.');
           });
       };
-      const decoded = await audioRef.current.decodeFile(f);
+      const maxAudioBytes = p4ModeRef.current ? 64 * 1024 * 1024 : 220 * 1024 * 1024;
+      const decoded = await audioRef.current.decodeFile(f, maxAudioBytes);
       vid.muted = decoded;
     } else if (f.type.startsWith('image')) {
       const i = new Image();
@@ -786,6 +806,12 @@ export default function App() {
       setStatusText('Snapshot save cancelled.');
       return;
     }
+    // Redraw synchronously right before toBlob so preserveDrawingBuffer=false always captures live pixels
+    const A = evalAll(tlRef.current.t);
+    setupSize(A, false);
+    const scale = Math.max(2, Math.round((A.pq ? 960 : 640) / dspRef.current.dw));
+    const fId = fcRef.current;
+    produce(tlRef.current.t, A, scale, fId * 7919 + 7, fId, false);
     const blob = await new Promise<Blob | null>((res) => oc.toBlob(res, 'image/png'));
     if (!blob) return;
     const msg = await saveToDestination(dest, blob);
@@ -894,12 +920,12 @@ export default function App() {
     if (!oc || !vid) return;
 
     const fps = xfps || 30;
-    const PW = [640, 960, 1280][xq] || 960;
+    const PW = [480, 640, 960, 1280][xq] || 960;
     const hasA = modeRef.current === 'video' && !!audioRef.current.abuf;
     const dur = tlRef.current.dur;
     const N = Math.max(1, Math.floor(dur * fps));
 
-    setupSize(evalAll(0));
+    setupSize(evalAll(0), true);
     const DW = dspRef.current.dw;
     const DH = dspRef.current.dh;
     const S = Math.max(1, Math.round(PW / DW));
@@ -927,6 +953,9 @@ export default function App() {
     audioRef.current.stop();
     tlRef.current.play = false;
     glCrtRef.current?.resetPersistence();
+    if ((paramsRef.current.bwOn || 0) <= 0.5) {
+      dspRef.current.releaseBwBuffers();
+    }
 
     const vch: EncodedChunk[] = [];
     const ach: EncodedChunk[] = [];
@@ -954,7 +983,7 @@ export default function App() {
         },
       });
 
-      const baseBitrate = [3.2e6, 6.2e6, 10.5e6][xqual] || 6.2e6;
+      const baseBitrate = [1.8e6, 3.2e6, 6.2e6, 10.5e6][xqual] || 6.2e6;
       const vcfg: VideoEncoderConfig = {
         codec: cd.c,
         width: W2,
@@ -1043,7 +1072,7 @@ export default function App() {
           let cnt = 0;
           while (i < N && i / fps <= mt + 0.5 / fps) {
             if (first) {
-              produce(i / fps, evalAll(i / fps), S, (i + 1) * 7919 + 7, i);
+              produce(i / fps, evalAll(i / fps), S, (i + 1) * 7919 + 7, i, true);
               first = false;
             }
             cnt++;
@@ -1067,7 +1096,7 @@ export default function App() {
       for (; i < N && !xstopRef.current && !encErr; ) {
         const s = plan[i];
         if (modeRef.current === 'video') await seekVideoTo(vid, s);
-        produce(s, evalAll(s), S, (i + 1) * 7919 + 7, i);
+        produce(s, evalAll(s), S, (i + 1) * 7919 + 7, i, true);
         await emit();
         if ((i & 3) === 0) await maybeReport();
       }
@@ -1140,7 +1169,7 @@ export default function App() {
           ? muxMP4({ w: W2, h: H2, vch, vdesc, ach, adesc, sr: 48000 })
           : muxWebM({ w: W2, h: H2, vc: cd.c, vch, ach, dur: N / fps });
 
-      // Free encoded chunk arrays immediately to keep 4GB RAM systems comfortable
+      // Free encoded chunk arrays immediately to keep 2GB RAM systems comfortable
       vch.length = 0;
       ach.length = 0;
 
@@ -1151,15 +1180,12 @@ export default function App() {
         const savedMsg = await saveToDestination(saveDest, bytes);
         setProgress(null);
         setStatusText(`${savedMsg} · ${mb} MB in ${totalSec}s`);
-        if (bytes.byteLength < 64 * 1024 * 1024) {
-          const previewBytes = new Uint8Array(bytes.byteLength);
-          previewBytes.set(bytes);
-          setExportResult({ blob: new Blob([previewBytes], { type: `video/${cd.f}` }), ext: cd.f });
+        const previewCap = p4ModeRef.current ? 16 * 1024 * 1024 : 64 * 1024 * 1024;
+        if (bytes.byteLength < previewCap) {
+          setExportResult({ blob: new Blob([bytes as unknown as BlobPart], { type: `video/${cd.f}` }), ext: cd.f });
         }
       } else {
-        const blobBytes = new Uint8Array(bytes.byteLength);
-        blobBytes.set(bytes);
-        const blob = new Blob([blobBytes], { type: `video/${cd.f}` });
+        const blob = new Blob([bytes as unknown as BlobPart], { type: `video/${cd.f}` });
         setProgress(null);
         setStatusText(`Rendered ${mb} MB (.${cd.f}) in ${totalSec}s.`);
         setExportResult({ blob, ext: cd.f });
@@ -1172,6 +1198,7 @@ export default function App() {
     } finally {
       xbusyRef.current = false;
       setExporting(false);
+      postImgRef.current = null;
       if (vid) vid.loop = tlRef.current.loop;
       glCrtRef.current?.resetPersistence();
       dirtyRef.current = 1;
@@ -1355,6 +1382,27 @@ export default function App() {
           </button>
           <button
             type="button"
+            id="p4m"
+            className={p4Mode ? 'on' : ''}
+            title="Pentium 4 + 2GB RAM optimization: single-pass CRT, 30fps preview cap, 160p preview & lazy buffers"
+            onClick={() => {
+              const next = !p4Mode;
+              p4ModeRef.current = next;
+              setP4Mode(next);
+              if (next) {
+                setXq(0);
+                setXqual(0);
+                if (xfps > 24) setXfps(24);
+                if ((paramsRef.current.bwOn || 0) <= 0.5) dspRef.current.releaseBwBuffers();
+              }
+              glCrtRef.current?.resetPersistence();
+              dirtyRef.current = 1;
+            }}
+          >
+            P4 · 2GB RAM
+          </button>
+          <button
+            type="button"
             id="byp"
             className={bypassOn ? 'on' : ''}
             onClick={() => {
@@ -1494,9 +1542,10 @@ export default function App() {
                 <option value="webm-vp8">WebM (VP8 Fast)</option>
               </select>
               <select id="xq" value={xq} onChange={(e) => setXq(+e.target.value)}>
-                <option value={0}>640 wide</option>
-                <option value={1}>960 wide</option>
-                <option value={2}>1280 wide</option>
+                <option value={0}>480 wide (P4 · 2GB)</option>
+                <option value={1}>640 wide</option>
+                <option value={2}>960 wide</option>
+                <option value={3}>1280 wide</option>
               </select>
               <select id="xfps" value={xfps} onChange={(e) => setXfps(+e.target.value)}>
                 <option value={24}>24 fps</option>
@@ -1509,9 +1558,10 @@ export default function App() {
                 value={xqual}
                 onChange={(e) => setXqual(+e.target.value)}
               >
-                <option value={0}>Fast · 4GB RAM</option>
-                <option value={1}>Balanced HD</option>
-                <option value={2}>Max Bitrate</option>
+                <option value={0}>Ultra-Lite · 2GB RAM</option>
+                <option value={1}>Fast · 4GB RAM</option>
+                <option value={2}>Balanced HD</option>
+                <option value={3}>Max Bitrate</option>
               </select>
               {exporting && (
                 <button

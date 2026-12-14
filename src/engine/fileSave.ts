@@ -76,7 +76,7 @@ export async function saveToDestination(
       data instanceof Uint8Array
         ? data
         : new Uint8Array(await data.arrayBuffer());
-    const CHUNK = 4 * 1024 * 1024;
+    const CHUNK = 1024 * 1024;
     for (let offset = 0; offset < bytes.byteLength; offset += CHUNK) {
       const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + CHUNK));
       await tauri.invoke('write_file_chunk', {
@@ -91,11 +91,22 @@ export async function saveToDestination(
   if (dest.kind === 'fsa') {
     const writable = await dest.handle.createWritable();
     if (data instanceof Blob) {
-      await data.stream().pipeTo(writable);
+      if (typeof WritableStream !== 'undefined' && writable instanceof WritableStream) {
+        await data.stream().pipeTo(writable);
+      } else {
+        await writable.write(data);
+        await writable.close();
+      }
     } else {
-      const copy = new Uint8Array(data.byteLength);
-      copy.set(data);
-      await writable.write(copy);
+      const CHUNK = 2 * 1024 * 1024;
+      const chunkBuf = new Uint8Array(Math.min(CHUNK, data.byteLength));
+      for (let offset = 0; offset < data.byteLength; offset += CHUNK) {
+        const end = Math.min(data.byteLength, offset + CHUNK);
+        const len = end - offset;
+        const view = len === chunkBuf.byteLength ? chunkBuf : chunkBuf.subarray(0, len);
+        view.set(data.subarray(offset, end));
+        await writable.write(view);
+      }
       await writable.close();
     }
     return `Saved as ${dest.handle.name}`;
@@ -104,11 +115,7 @@ export async function saveToDestination(
   const blob =
     data instanceof Blob
       ? data
-      : (() => {
-          const copy = new Uint8Array(data.byteLength);
-          copy.set(data);
-          return new Blob([copy]);
-        })();
+      : new Blob([data as unknown as BlobPart]);
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

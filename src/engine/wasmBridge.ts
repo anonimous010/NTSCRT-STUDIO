@@ -87,13 +87,14 @@ export class RustWasmAccelerator {
       this.lastH = h;
     }
     const input = new Uint8Array(srcRgba.buffer, srcRgba.byteOffset, srcRgba.byteLength);
+    const evJson = events.length === 0 ? '[]' : JSON.stringify(events);
     const out = this.instance.process_frame(
       input,
       t,
       frameIdx,
       seed,
       JSON.stringify(params),
-      JSON.stringify(events),
+      evJson,
       ntscOn,
       glitchOn
     );
