@@ -1,24 +1,29 @@
-name: Build Rust Core, Windows .exe & Linux .AppImage
+name: Build Rust Core, Web & Cross-Platform Releases
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       confirmar_compilacion:
-        description: "¿Seguro que deseas compilar Rust, WASM, .exe y .AppImage?"
+        description: "¿Seguro que deseas compilar Rust, WASM, Web y binarios para Windows, Linux y macOS?"
         type: choice
         required: true
-        default: "no"
+        default: "si"
         options:
-          - "no"
           - "si"
+          - "no"
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 jobs:
   verify-rust-and-web:
-    name: Test Rust Core & Web Build
-    if: ${{ inputs.confirmar_compilacion == 'si' }}
+    name: Test Rust Core & Build Web (WASM SIMD)
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -56,23 +61,67 @@ jobs:
           npm install --legacy-peer-deps
           npm run lint
           npm run build
+          mkdir -p web-artifact
+          cd dist && zip -r ../web-artifact/NTSCRT-web-dist.zip .
+
+      - name: Upload Web dist archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ntscrt-web-dist
+          path: web-artifact/NTSCRT-web-dist.zip
+          if-no-files-found: error
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy-pages:
+    name: Deploy Web App (GitHub Pages)
+    needs: verify-rust-and-web
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
 
   build-desktop:
-    name: Build Desktop (${{ matrix.platform }})
+    name: Build Desktop (${{ matrix.label }})
     needs: verify-rust-and-web
-    if: ${{ inputs.confirmar_compilacion == 'si' }}
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-latest
+          - label: Windows x64
+            platform: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
-            artifact_name: ntscrt-windows-exe
-          - platform: ubuntu-22.04
+            artifact_name: ntscrt-windows-x64
+            os_kind: windows
+          - label: Linux x64
+            platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundles: appimage,deb
-            artifact_name: ntscrt-linux-appimage
+            artifact_name: ntscrt-linux-x64
+            os_kind: linux
+          - label: macOS Apple Silicon (arm64)
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg,app
+            artifact_name: ntscrt-macos-arm64
+            os_kind: macos
+          - label: macOS Intel (x64)
+            platform: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg,app
+            artifact_name: ntscrt-macos-x64
+            os_kind: macos
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -89,7 +138,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Linux Tauri & AppImage dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.os_kind == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -113,27 +162,58 @@ jobs:
       - name: Install Node dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build Tauri Desktop Bundle (.exe / .AppImage)
+      - name: Generate macOS .icns icon bundle
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        run: |
+          npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+          node -e "
+            const fs = require('fs');
+            const p = 'src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            if (!cfg.bundle.icon.includes('icons/icon.icns')) {
+              cfg.bundle.icon.push('icons/icon.icns');
+              fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+            }
+          "
+
+      - name: Build Tauri Desktop Bundle
         shell: bash
         env:
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
-      - name: Collect standalone Windows .exe
-        if: matrix.platform == 'windows-latest'
+      - name: Collect Windows x64 Portable & Installer .exe
+        if: matrix.os_kind == 'windows'
         shell: bash
         run: |
           mkdir -p artifacts
-          cp target/${{ matrix.target }}/release/ntscrt-desktop.exe artifacts/NTSCRT-portable.exe || true
-          find target/${{ matrix.target }}/release/bundle -type f -name "*.exe" -exec cp {} artifacts/ \;
+          cp "target/${{ matrix.target }}/release/ntscrt-desktop.exe" "artifacts/NTSCRT-portable_x64.exe"
+          find "target/${{ matrix.target }}/release/bundle" -type f -name "*.exe" -exec cp {} artifacts/ \;
+          ls -la artifacts
 
-      - name: Collect Linux .AppImage
-        if: matrix.platform == 'ubuntu-22.04'
+      - name: Collect Linux x64 .AppImage & .deb
+        if: matrix.os_kind == 'linux'
         shell: bash
         run: |
           mkdir -p artifacts
-          find target/${{ matrix.target }}/release/bundle -type f \( -name "*.AppImage" -o -name "*.deb" \) ! -name "linuxdeploy*" -exec cp {} artifacts/ \;
+          find "target/${{ matrix.target }}/release/bundle" -type f \( -name "*.AppImage" -o -name "*.deb" \) ! -name "linuxdeploy*" -exec cp {} artifacts/ \;
+          ls -la artifacts
+
+      - name: Collect macOS .dmg & .app archive
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          find "target/${{ matrix.target }}/release/bundle" -type f -name "*.dmg" -exec cp {} artifacts/ \;
+          APP_DIR=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
+          if [ -n "$APP_DIR" ]; then
+            ARCH_TAG="aarch64"
+            if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then ARCH_TAG="x64"; fi
+            tar -czf "artifacts/NTSCRT_0.2.0_${ARCH_TAG}-macOS.app.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
+          fi
+          ls -la artifacts
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
@@ -142,8 +222,26 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
-      - name: Attach to GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: ${{ github.event_name == 'push' || inputs.confirmar_compilacion == 'si' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: all-artifacts
+
+      - name: Gather release assets
+        run: |
+          mkdir -p release-assets
+          find all-artifacts -type f -exec cp {} release-assets/ \;
+          ls -la release-assets
+
+      - name: Publish Release v0.2.0
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v0.2.0' }}
+          name: "NTSCRT Studio v0.2.0 (70s-90s RF/VHS/S-VHS Engine)"
+          make_latest: true
+          files: release-assets/*

@@ -59,7 +59,7 @@ void main() {
   float u = (ox + 0.5) / uOutSize.x * 2.0 - 1.0;
   float v = (oy + 0.5) / uOutSize.y * 2.0 - 1.0;
 
-  float sagScale = (uMono == 1 && uHvSag > 0.0) ? (1.0 / (1.0 + uHvSag)) : 1.0;
+  float sagScale = (uHvSag > 0.0) ? (1.0 / (1.0 + uHvSag)) : 1.0;
   float uu = (uCurve > 0.0 ? u * (1.0 + v * v * uCurve) : u) * sagScale;
   float vv = (uCurve > 0.0 ? v * (1.0 + u * u * uCurve) : v) * sagScale;
 
@@ -76,7 +76,9 @@ void main() {
   float r2 = u * u + v * v;
   float vig = 1.0 - uVig * r2 * 0.35;
 
-  float defocus = (uMono == 1) ? (clamp(r2 * 0.65, 0.0, 1.0) * uCornerBlur * 1.65 + uHvSag * 7.5) : 0.0;
+  float defocus = (uMono == 1)
+    ? (clamp(r2 * 0.65, 0.0, 1.0) * uCornerBlur * 1.65 + uHvSag * 7.5)
+    : (uHvSag * 2.2);
 
   vec3 col;
   if (uMono == 0 && uConv > 0.0) {
@@ -100,7 +102,7 @@ void main() {
   }
 
   float lum = clamp(dot(col, vec3(0.3, 0.59, 0.11)), 0.0, 1.0);
-  float kk = (6.0 / (1.0 + uGlow * 2.5 * lum)) / (1.0 + defocus * 0.55);
+  float kk = (6.0 / (1.0 + (uGlow * 2.5 + uHvSag * 3.0) * lum)) / (1.0 + defocus * 0.55);
   float scanW = 1.0 - uScan + uScan * exp(-(dy * dy) * kk);
 
   int oyI = int(oy);
@@ -109,7 +111,7 @@ void main() {
   int rowOff = (uMaskT == 1) ? (((oyI & 3) >= 2) ? 1 : 0) : ((uMaskT == 2) ? (oyI & 1) : 0);
   float slotRow = (uMaskT == 1 && (oyI & 3) == 3) ? (1.0 - effMask * 0.32) : 1.0;
 
-  float hvBoost = (uMono == 1) ? (1.0 + uHvSag * 0.65) : 1.0;
+  float hvBoost = (uMono == 1) ? (1.0 + uHvSag * 0.65) : (1.0 + uHvSag * 0.35);
   float br = uCbri * hvBoost * (1.0 + uScan * 0.38) / max(0.05, 1.0 - effMask * 0.48);
   float w = scanW * vig * br * slotRow;
 

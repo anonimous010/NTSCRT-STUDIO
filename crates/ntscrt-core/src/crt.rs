@@ -118,6 +118,21 @@ pub fn render_crt_rgba(
     let vg = a.vig;
     let conv = a.conv;
 
+    let mut avg_luma = 0.0f32;
+    if a.crt_sag > 0.01 && !src.is_empty() {
+        let step = (src.len() / 512).max(4) & !3;
+        let mut sum = 0.0f64;
+        let mut cnt = 0usize;
+        let mut idx = 1usize;
+        while idx < src.len() {
+            sum += src[idx] as f64;
+            cnt += 1;
+            idx += step;
+        }
+        avg_luma = ((sum / (cnt.max(1) as f64 * 255.0)) as f32) * a.crt_sag * 0.055;
+    }
+    let sag_scale = if avg_luma > 0.0 { 1.0 / (1.0 + avg_luma) } else { 1.0 };
+
     for l in 0..32 {
         let kk = 6.0 / (1.0 + gl * 2.5 * (l as f32 / 31.0));
         for j in 0..32 {
@@ -139,8 +154,8 @@ pub fn render_crt_rgba(
 
         for ox in 0..ow {
             let u = (ox as f32 + 0.5) / ow as f32 * 2.0 - 1.0;
-            let uu = if k_curv > 0.0 { u * (1.0 + v * v * k_curv) } else { u };
-            let vv = if k_curv > 0.0 { v * (1.0 + u * u * k_curv) } else { v };
+            let uu = (if k_curv > 0.0 { u * (1.0 + v * v * k_curv) } else { u }) * sag_scale;
+            let vv = (if k_curv > 0.0 { v * (1.0 + u * u * k_curv) } else { v }) * sag_scale;
             let o = ox * 4;
             if uu < -1.0 || uu > 1.0 || vv < -1.0 || vv > 1.0 {
                 row[o] = 0;

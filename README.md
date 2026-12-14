@@ -1,7 +1,7 @@
 # NTSCRT Studio — Real-Time NTSC, VHS & Vintage CRT Analog Signal Simulator
 
-[![GitHub Actions Build Status](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml/badge.svg)](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/PabloEmir/ntscrt?style=flat)](https://github.com/PabloEmir/ntscrt/releases)
+[![GitHub Actions Build Status](https://github.com/anonimous010/NTSCRT-STUDIO/actions/workflows/build-release.yml/badge.svg)](https://github.com/anonimous010/NTSCRT-STUDIO/actions/workflows/build-release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/anonimous010/NTSCRT-STUDIO?style=flat)](https://github.com/anonimous010/NTSCRT-STUDIO/releases)
 [![Rust + WASM SIMD](https://img.shields.io/badge/Rust-WASM%20SIMD-orange?logo=rust&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://github.com/PabloEmir/ntscrt)
 [![HTML5](https://img.shields.io/badge/HTML5-E34F26?logo=html5&logoColor=white)](https://github.com/PabloEmir/ntscrt)
@@ -14,11 +14,12 @@ The app is written in **Rust**, **TypeScript**, and **Tauri**. Its browser build
 
 ## Key Features
 
-- NTSC composite signal processing with chroma, noise, sync, and tape artifacts
-- VHS and S-VHS controls for SP, LP, EP/SLP, FM noise, sparkles, tracking, and dropouts
-- RF antenna controls, fine tuning, thermal noise, impulse bursts, and herringbone effects
+- NTSC composite (CVBS) and clean S-Video / S-VHS (Y/C) signal paths with dot crawl, 2D comb filter, and cross-color rainbowing
+- VHS (SP, LP, EP/SLP) and S-VHS Hi-Band controls for FM $f^2$ high-frequency noise, overmodulation sparklies, 4:1:1 color-under chroma bleed/delay, 1H azimuth comb, tracking, and 1H DOC dropouts
+- RF VHF/UHF antenna simulation: VSB/IF Nyquist roll-off, fine-tuning detune hue/920 kHz audio beat, thermal AWGN snow, negative AM impulse bursts, dual multipath ghosts, and AGC flutter
+- Decade-calibrated presets for 1970s RF/early VHS, 1980s cable/EP rentals/camcorders, and 1990s VHS HQ/S-VHS/S-Video consoles
 - 1940s–1960s B&W film and television mode with P4 phosphor tone
-- CRT curvature, phosphor masks, RGB convergence, scanlines, bloom, persistence, glare, and bezel
+- CRT curvature, phosphor masks, RGB convergence, HV beam blooming sag, scanlines, bloom, persistence, glare, and bezel
 - Aperture grille, slot mask, shadow mask, and wide grille CRT masks
 - Keyframe editing at the playback position
 - Live timeline triggers for track, scan, vertical hold, horizontal hold, and audio events
@@ -36,14 +37,15 @@ The app is written in **Rust**, **TypeScript**, and **Tauri**. Its browser build
 
 ## Download
 
-Download the portable executables and Linux packages from the [latest GitHub release](https://github.com/PabloEmir/ntscrt/releases/tag/ntscrt-prerelease):
+Download the desktop builds and web bundle from [GitHub Releases](https://github.com/anonimous010/NTSCRT-STUDIO/releases):
 
-- Windows portable executable: `NTSCRT_0.1.0_x64-portable.exe`
-- Windows installer: `NTSCRT_0.1.0_x64-setup.exe`
-- Linux AppImage: `NTSCRT_0.1.0_amd64.AppImage`
-- Linux Debian package: `NTSCRT_0.1.0_amd64.deb`
-
-The current published release is marked as a prerelease. A final stable release will replace this prerelease when available.
+- Windows x64 portable executable: `NTSCRT-portable_x64.exe`
+- Windows x64 installer: `NTSCRT_0.2.0_x64-setup.exe`
+- Linux x64 AppImage: `NTSCRT_0.2.0_amd64.AppImage`
+- Linux x64 Debian package: `NTSCRT_0.2.0_amd64.deb`
+- macOS Apple Silicon (arm64): `NTSCRT_0.2.0_aarch64.dmg`
+- macOS Intel (x64): `NTSCRT_0.2.0_x64.dmg`
+- Web bundle: `NTSCRT-web-dist.zip` (and GitHub Pages when enabled)
 
 ## Quick Start
 
@@ -114,6 +116,6 @@ NTSCRT Studio recrea NTSC, VHS y televisores CRT en tiempo real. Incluye efectos
 
 ## Links
 
-- [GitHub Releases](https://github.com/PabloEmir/ntscrt/releases)
-- [Build workflow](https://github.com/PabloEmir/ntscrt/actions/workflows/build-release.yml)
-- [Repository](https://github.com/PabloEmir/ntscrt)
+- [GitHub Releases](https://github.com/anonimous010/NTSCRT-STUDIO/releases)
+- [Build workflow](https://github.com/anonimous010/NTSCRT-STUDIO/actions/workflows/build-release.yml)
+- [Repository](https://github.com/anonimous010/NTSCRT-STUDIO)

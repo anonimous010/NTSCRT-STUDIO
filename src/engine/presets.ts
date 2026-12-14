@@ -267,6 +267,34 @@ export const LOOKS: Record<string, ParamMap> = {
     lnoise: 0.08, cnoise: 0.1, sharp: 0.4, ring: 0.28, hs: 0, tnh: 0,
     curve: 0.05, maskT: 0, conv: 0.25, crtSag: 0.1,
   },
+  '1970s UHF Distant Station (Snow + Ghosts)': {
+    ycSep: 0, tape: 0, gen: 0, rfOn: 1, rfVsb: 0.52, rfTune: -0.38, rfNoise: 0.62, rfImp: 0.34,
+    comp: 0.92, comb: 0.05, crossColor: 0.58, lsmear: 0.24, clp: 5, chromaSub: 0, cbleed: 0.16, cdx: 2,
+    ghost: 0.58, ghost2: -0.36, gdel: 16, gblur: 4, rfint: 0.38, hum: 0.24, agcPump: 0.35, sig: 0.58,
+    lnoise: 0.22, cnoise: 0.28, fmNoise: 0, fmSparkle: 0, hs: 0, tnh: 0,
+    curve: 0.2, conv: 1.15, crtSag: 0.62, bloom: 0.52, glow: 0.46, bezel: 0.55, warm: 0.22,
+    awow: 0.06, ahiss: 0.25, ahum: 0.2,
+  },
+  '1980s Home Camcorder (VHS-C / EP)': {
+    ycSep: 0, tape: 3, gen: 0.8, rfOn: 0, comp: 0.42, comb: 0.25, crossColor: 0.28,
+    lsmear: 0.38, fmNoise: 0.42, fmSparkle: 0.24, clp: 7, chromaSub: 0.45, cbleed: 0.54, csat: 1.18,
+    cdx: 3, cphn: 0.24, lnoise: 0.22, cnoise: 0.28, agcPump: 0.4, tsat: 0.42, bstreak: 0.48,
+    hs: 8, tnh: 12, tni: 0.35, jit: 0.16, jitV: 0.12,
+    osdOn: 1, osd: 5, osdMode: 2, osdCol: 0, interlace: 2, awow: 0.2, ahiss: 0.18,
+  },
+  '1990s VHS HQ (SP 4-Head Clean)': {
+    ycSep: 0, tape: 1, gen: 0.2, rfOn: 0, comp: 0.36, comb: 0.62, crossColor: 0.18,
+    lsmear: 0.14, fmNoise: 0.18, fmSparkle: 0.08, clp: 4, chromaSub: 0.22, cbleed: 0.22, csat: 1.08,
+    cdx: 2, cphn: 0.08, lnoise: 0.09, cnoise: 0.11, sharp: 0.44, ring: 0.22, edge: 0.08,
+    hs: 5, tnh: 5, tni: 0.15, curve: 0.05, maskT: 0, conv: 0.22, crtSag: 0.08, bezel: 0.12,
+  },
+  '1990s S-Video Console (SNES / PS1)': {
+    dh: 240, interlace: 0, ycSep: 1, tape: 0, gen: 0, rfOn: 0, comp: 0, comb: 1, crossColor: 0,
+    lsmear: 0.02, fmNoise: 0, fmSparkle: 0, clp: 2, chromaSub: 0, cbleed: 0.06, csat: 1.12, cdx: 0,
+    cphn: 0, lnoise: 0.02, cnoise: 0.02, snow: 0, fleck: 0, oxideDrop: 0, sharp: 0.28, ring: 0.14,
+    edge: 0, hs: 0, tnh: 0, closs: 0, bstreak: 0,
+    scan: 0.72, mask: 0.45, maskT: 0, curve: 0.03, glow: 0.24, bloom: 0.28, conv: 0.15, crtSag: 0.05, bezel: 0.1,
+  },
   'Clean S-Video': {
     ycSep: 1, tape: 0, rfOn: 0, comp: 0, crossColor: 0, lsmear: 0.05, clp: 2, chromaSub: 0, cbleed: 0.05, cdx: 0,
     fmNoise: 0, fmSparkle: 0, lnoise: 0.03, cnoise: 0.03, snow: 0, fleck: 0, oxideDrop: 0, ring: 0.1, edge: 0,
@@ -402,7 +430,11 @@ export const CRTS: Record<string, ParamMap> = {
   },
   '90s Monitor (Shadow Mask)': {
     scan: 0.45, mask: 0.55, maskT: 2, curve: 0.06, glow: 0.2, bloom: 0.25, persist: 0.12,
-    conv: 0.3, bezel: 0.15, glare: 0.12, warm: 0, vig: 0.25, cbri: 1.2,
+    conv: 0.3, bezel: 0.15, glare: 0.12, warm: 0, vig: 0.25, cbri: 1.2, crtSag: 0.08,
+  },
+  '1990s Flat Trinitron (WEGA)': {
+    scan: 0.68, mask: 0.42, maskT: 0, curve: 0.01, glow: 0.2, bloom: 0.22, persist: 0.14,
+    conv: 0.12, bezel: 0.08, glare: 0.08, warm: -0.04, vig: 0.15, cbri: 1.24, crtSag: 0.04,
   },
   'crt-royale': {
     scan: 0.65, mask: 0.5, maskT: 1, curve: 0.1, glow: 0.5, bloom: 0.55, persist: 0.22,

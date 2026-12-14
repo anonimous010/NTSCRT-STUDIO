@@ -89,6 +89,9 @@ export function computeAudioFx(
   const totMuf = Math.min(1, Math.max(mf, ao ? A.amuf : 0) + (eqOn ? 0.35 : 0));
   const freq = Math.min(eqOn ? 5500 : 22000, 22000 * Math.pow(0.022, totMuf));
 
+  const rfHiss = ao && (A.rfOn || 0) >= 0.5 ? (A.rfNoise || 0) * 0.35 : 0;
+  const rfHum = ao && (A.rfOn || 0) >= 0.5 ? Math.abs(A.rfTune || 0) * 0.28 : 0;
+
   return {
     sp,
     mf,
@@ -96,8 +99,8 @@ export function computeAudioFx(
     act,
     c: glitchC + wowC,
     f: freq,
-    hiss: ao ? A.ahiss : 0,
-    hum: ao ? A.ahum : 0,
+    hiss: ao ? Math.min(1, A.ahiss + rfHiss) : 0,
+    hum: ao ? Math.min(1, A.ahum + rfHum) : 0,
     sat: ao ? A.asat : 0,
   };
 }

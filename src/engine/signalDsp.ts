@@ -77,6 +77,8 @@ export class SignalDsp {
   private Q = new Float32Array(0);
   private T = new Float32Array(0);
   private gY = new Float32Array(0);
+  private gI = new Float32Array(0);
+  private gQ = new Float32Array(0);
   private vY = new Float32Array(0);
   private vI = new Float32Array(0);
   private vQ = new Float32Array(0);
@@ -106,6 +108,8 @@ export class SignalDsp {
   private hasBwLag = false;
   public bwHvSagVal = 0;
   private hvSagState = 0;
+  public colorHvSagVal = 0;
+  private colorHvSagState = 0;
   private readonly scratches = Array.from({ length: 10 }, () => ({
     active: false,
     x: 0.5,
@@ -145,6 +149,8 @@ export class SignalDsp {
     this.Q = new Float32Array(len);
     this.T = new Float32Array(len);
     this.gY = new Float32Array(len);
+    this.gI = new Float32Array(len);
+    this.gQ = new Float32Array(len);
     this.vY = new Float32Array(len);
     this.vI = new Float32Array(len);
     this.vQ = new Float32Array(len);
@@ -174,6 +180,8 @@ export class SignalDsp {
     this.hasBwLag = false;
     this.bwHvSagVal = 0;
     this.hvSagState = 0;
+    this.colorHvSagVal = 0;
+    this.colorHvSagState = 0;
   }
 
   public setSeed(sd0: number) {
@@ -254,16 +262,20 @@ export class SignalDsp {
     const W = this.dw;
     const H = this.dh;
     const sx = W / 320;
-    const tp = ntscOn ? Math.round(A.tape) || 0 : 0;
+    const tp = ntscOn ? Math.min(4, Math.max(0, Math.round(A.tape) || 0)) : 0;
     const per = Math.max(3, 6 * sx);
     const gen = ntscOn ? A.gen : 0;
     const gMul = 1 + gen * 0.45;
-    const tpSm = tp === 0 ? 0 : tp === 1 ? 0.12 : tp === 2 ? 0.25 : 0.45;
+    const tpSm = [0, 0.12, 0.24, 0.42, 0.04][tp];
     const sm = Math.min(0.95, (ntscOn ? A.lsmear * gMul : 0) * 0.7 + tpSm);
-    const tpClp = tp === 0 ? 0 : tp === 1 ? 1 : tp === 2 ? 2 : 4;
+    const tpClp = [0, 1, 2, 4, 1][tp];
+    const tpSnr = [1, 1, 1.35, 1.65, 0.72][tp];
+    const tpEdge = [0, 0.08, 0.14, 0.22, 0.05][tp];
     const R = ntscOn ? Math.round((A.clp * gMul + tpClp) * sx) : 0;
+    const ycClean = (A.ycSep || 0) >= 0.5;
+    const rfActive = ntscOn && (A.rfOn || 0) >= 0.5;
     const sig = glitchOn ? A.sig : 1;
-    const snowP = (ntscOn ? A.snow * (1 + gen * 0.6) : 0) + (1 - sig) * 0.3;
+    const snowP = (ntscOn ? A.snow * (1 + gen * 0.6) * tpSnr : 0) + (1 - sig) * 0.3;
     const kill = sig < 0.4 ? Math.min(1, (0.4 - sig) / 0.2) : 0;
     const hsR = ntscOn ? Math.round((A.hs * H) / 240) : 0;
     const whR = ntscOn ? Math.round(A.hswh * H) : 0;
@@ -274,6 +286,7 @@ export class SignalDsp {
     const hd = (this.rnd() - 0.5) * 360;
     const ilace = Math.round(A.interlace) || 0;
     const fOdd = frameIdx & 1;
+    let colorYSum = 0;
 
     // Vertical mechanical transport micro-jitter (capstan / pinch-roller instability)
     let vJitOff = 0;
@@ -284,9 +297,13 @@ export class SignalDsp {
       }
     }
 
-    // VHS AGC exposure pumping (reacts smoothly to previous frame luma)
+    // VHS AGC exposure pumping + RF airplane flutter
     const agcAmt = ntscOn ? (A.agcPump || 0) : 0;
-    const agcGain = agcAmt > 0 ? Math.max(0.74, Math.min(1.38, 1 + ((118 - this.agcState) / 145) * agcAmt)) : 1;
+    const agcFlutter = rfActive && agcAmt > 0 ? 1 + Math.sin(t * 21.5) * 0.045 * agcAmt : 1;
+    const agcGain =
+      agcAmt > 0
+        ? Math.max(0.74, Math.min(1.38, (1 + ((118 - this.agcState) / 145) * agcAmt) * agcFlutter))
+        : 1;
     let frameYAccum = 0;
 
     let ovY0 = 0;
@@ -436,7 +453,7 @@ export class SignalDsp {
 
     let ge = 0;
     const Y = this.Y, I = this.I, Q = this.Q, T = this.T;
-    const gY = this.gY, vY = this.vY, vI = this.vI, vQ = this.vQ;
+    const gY = this.gY, gI = this.gI, gQ = this.gQ, vY = this.vY, vI = this.vI, vQ = this.vQ;
     const pI = this.pI, pQ = this.pQ, N2 = this.N2;
     const cSig = this.cSig, pComp = this.pComp, mI = this.mI, mQ = this.mQ;
     const tI = this.tI, tQ = this.tQ;
@@ -487,7 +504,15 @@ export class SignalDsp {
       }
 
       if (ntscOn) {
-        xo += Math.sin(y * 0.09 + t * 3) * (A.edge * (1 + gen * 0.5)) * sx * 0.4;
+        const edgeEff = A.edge * (1 + gen * 0.5) + tpEdge * (1 + gen * 0.35);
+        xo += Math.sin(y * 0.09 + t * 3) * edgeEff * sx * 0.4;
+        if (tp > 0 && (gen > 0.3 || A.edge > 0.2)) {
+          const topLim = Math.max(4, H * 0.11);
+          if (y < topLim) {
+            const ff = 1 - y / topLim;
+            xo += ff * ff * (A.edge * 0.65 + gen * 0.55) * sx * (Math.sin(t * 6.5) * 2.1 + (this.rnd() - 0.5) * 1.3);
+          }
+        }
         if (hsR && y >= yb1) ng += 1.5;
         if (whR > 0 && y >= H - whR) {
           const d = (y - (H - whR) + 1) / whR;
@@ -669,7 +694,136 @@ export class SignalDsp {
       }
 
       if (ntscOn) {
-        if (A.comp > 0) {
+        // Step 2: RF / Antenna Link (VHF/UHF multipath, VSB Nyquist ramp, fine-tune detune, AWGN & AM impulse)
+        if (rfActive) {
+          const gh1 = A.ghost || 0;
+          const gh2 = A.ghost2 || 0;
+          if (gh1 !== 0 || gh2 !== 0) {
+            gY.set(Y.subarray(0, W));
+            gI.set(I.subarray(0, W));
+            gQ.set(Q.subarray(0, W));
+            const gb = Math.round((A.gblur || 0) * sx);
+            let gs = gY;
+            if (gb > 0) {
+              pI[0] = 0;
+              for (let x = 0; x < W; x++) pI[x + 1] = pI[x] + gY[x];
+              for (let x = 0; x < W; x++) {
+                const lo = x - gb < 0 ? 0 : x - gb;
+                const hi = x + gb >= W ? W - 1 : x + gb;
+                T[x] = (pI[hi + 1] - pI[lo]) / (hi - lo + 1);
+              }
+              gs = T;
+            }
+            if (gh1 !== 0) {
+              const d1 = Math.max(1, Math.round(A.gdel * sx));
+              const g1 = gh1 * 0.6;
+              const th1 = A.gdel * 0.37;
+              const c1 = Math.cos(th1);
+              const s1 = Math.sin(th1);
+              const cg1 = gh1 * 0.34;
+              for (let x = d1; x < W; x++) {
+                const sx1 = x - d1;
+                Y[x] += g1 * gs[sx1];
+                const gi = gI[sx1];
+                const gq = gQ[sx1];
+                I[x] += cg1 * (gi * c1 - gq * s1);
+                Q[x] += cg1 * (gi * s1 + gq * c1);
+              }
+            }
+            if (gh2 !== 0) {
+              const d2 = Math.max(2, Math.round((A.gdel * 1.75 + 4) * sx));
+              const g2 = gh2 * 0.48;
+              const th2 = A.gdel * 0.63 + 1.1;
+              const c2 = Math.cos(th2);
+              const s2 = Math.sin(th2);
+              const cg2 = gh2 * 0.25;
+              for (let x = d2; x < W; x++) {
+                const sx2 = x - d2;
+                Y[x] += g2 * gs[sx2];
+                const gi = gI[sx2];
+                const gq = gQ[sx2];
+                I[x] += cg2 * (gi * c2 - gq * s2);
+                Q[x] += cg2 * (gi * s2 + gq * c2);
+              }
+            }
+          }
+
+          const vsb = A.rfVsb || 0;
+          if (vsb > 0.01) {
+            const vsbAl = Math.max(0.35, 1 - vsb * 0.45);
+            for (let x = 1; x < W; x++) Y[x] = Y[x - 1] + (Y[x] - Y[x - 1]) * vsbAl;
+            T.set(Y.subarray(0, W));
+            this.ringF(T, Y, W, vsb * 0.42, per);
+          }
+
+          const det = A.rfTune || 0;
+          if (Math.abs(det) > 0.005) {
+            const hueRad = (det * 42 * Math.PI) / 180;
+            const hc = Math.cos(hueRad);
+            const hsSin = Math.sin(hueRad);
+            for (let x = 0; x < W; x++) {
+              const ii = I[x];
+              const qq = Q[x];
+              I[x] = ii * hc - qq * hsSin;
+              Q[x] = ii * hsSin + qq * hc;
+            }
+            if (det < 0) {
+              const softAl = Math.max(0.45, 1 + det * 0.45);
+              for (let x = 1; x < W; x++) Y[x] = Y[x - 1] + (Y[x] - Y[x - 1]) * softAl;
+            } else if (W > 2) {
+              const pk = det * 0.55;
+              let prevY = Y[0];
+              for (let x = 1; x < W; x++) {
+                const cur = Y[x];
+                Y[x] = cur + pk * (cur - prevY);
+                prevY = cur;
+              }
+            }
+            const beatAmp = Math.abs(det) * 20;
+            const beatPh = y * 0.85 + t * 34;
+            for (let x = 0; x < W; x++) {
+              Y[x] += Math.sin(x * 0.54 + beatPh) * beatAmp;
+            }
+          }
+
+          const rfn = A.rfNoise || 0;
+          if (rfn > 0.005) {
+            const yn = rfn * 54 * ng;
+            const cnRf = rfn * 38 * ng;
+            for (let x = 0; x < W; x++) {
+              const gy = (this.rnd() + this.rnd() + this.rnd() - 1.5) * 1.15;
+              const gi = (this.rnd() + this.rnd() - 1.0) * 1.25;
+              const gq = (this.rnd() + this.rnd() - 1.0) * 1.25;
+              Y[x] += gy * yn;
+              I[x] += gi * cnRf;
+              Q[x] += gq * cnRf;
+            }
+          }
+
+          const rfi = A.rfImp || 0;
+          if (rfi > 0.005 && W > 8 && this.rnd() < rfi * 0.28) {
+            const spikes = 1 + ((this.rnd() * 2) | 0);
+            for (let sp = 0; sp < spikes; sp++) {
+              const x0 = (this.rnd() * (W - 6)) | 0;
+              const len = 2 + ((this.rnd() * 12 * sx) | 0);
+              const end = Math.min(W - 3, x0 + len);
+              const depth = 0.65 + this.rnd() * 0.35;
+              for (let x = x0; x < end; x++) {
+                const env = 1 - (x - x0) / Math.max(1, len);
+                Y[x] *= 1 - depth * (0.5 + 0.5 * env);
+                I[x] *= 0.35;
+                Q[x] *= 0.35;
+              }
+              const tailEnd = Math.min(W, end + 3);
+              for (let x = end; x < tailEnd; x++) {
+                Y[x] = Math.min(255, Y[x] + 68 * (1 - (x - end) / 3) * rfi);
+              }
+            }
+          }
+        }
+
+        // Step 3 & 4: Composite CVBS multiplexing (bypassed on S-Video / S-VHS Y/C path)
+        if (!ycClean && A.comp > 0) {
           const cm = A.comp;
           const cb = y > 0 ? A.comb : 0;
           const ps = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
@@ -700,7 +854,7 @@ export class SignalDsp {
 
         // NTSC Cross-Color Rainbow (high-frequency luma transitions bleeding into chroma subcarrier)
         const ccAmt = A.crossColor || 0;
-        if (ccAmt > 0 && W > 3) {
+        if (!ycClean && ccAmt > 0 && W > 3) {
           const psC = ((y & 1) ^ fOdd) !== 0 ? -1 : 1;
           const ccGain = ccAmt * 0.85 * gMul;
           for (let x = 2; x < W - 1; x++) {
@@ -728,6 +882,33 @@ export class SignalDsp {
         }
         this.ringF(T, Y, W, A.ring * 1.5, per);
 
+        // VHS FM Luminance: f^2 triangular high-frequency noise & edge overmodulation sparklies
+        const fmN = A.fmNoise || 0;
+        if (fmN > 0.005) {
+          const fmAmp = fmN * tpSnr * gMul * 36 * ng;
+          let prevFm = (this.rnd() + this.rnd() - 1) * 1.25;
+          for (let x = 0; x < W; x++) {
+            const curFm = (this.rnd() + this.rnd() - 1) * 1.25;
+            const diffFm = curFm - prevFm;
+            prevFm = curFm;
+            Y[x] += diffFm * fmAmp;
+          }
+        }
+        const fmSp = A.fmSparkle || 0;
+        if (fmSp > 0.005 && W > 4) {
+          const spProb = fmSp * 0.16 * gMul;
+          for (let x = 1; x < W - 1; x++) {
+            const edge = Y[x] - Y[x - 1];
+            if (Math.abs(edge) > 36 && this.rnd() < spProb) {
+              const slen = 1 + ((this.rnd() * 3.5 * sx) | 0);
+              const sval = edge > 0 ? 248 : 10;
+              const end = Math.min(W, x + slen);
+              for (let k = x; k < end; k++) Y[k] = sval;
+              x = end;
+            }
+          }
+        }
+
         if (A.bstreak > 0) {
           let dr = 0;
           const bs = A.bstreak * 0.75;
@@ -749,7 +930,7 @@ export class SignalDsp {
             }
           }
         }
-        if (A.ghost !== 0) {
+        if (!rfActive && (A.ghost !== 0 || (A.ghost2 || 0) !== 0)) {
           gY.set(Y.subarray(0, W));
           const d = Math.round(A.gdel * sx);
           const gb = Math.round(A.gblur * sx);
@@ -764,8 +945,15 @@ export class SignalDsp {
             }
             gs = T;
           }
-          const gh = A.ghost * 0.6;
-          for (let x = d; x < W; x++) Y[x] += gh * gs[x - d];
+          if (A.ghost !== 0) {
+            const gh = A.ghost * 0.6;
+            for (let x = d; x < W; x++) Y[x] += gh * gs[x - d];
+          }
+          if ((A.ghost2 || 0) !== 0) {
+            const d2 = Math.max(2, Math.round((A.gdel * 1.75 + 4) * sx));
+            const gh2 = A.ghost2 * 0.48;
+            for (let x = d2; x < W; x++) Y[x] += gh2 * gs[x - d2];
+          }
         }
 
         if (A.fleck > 0 && this.rnd() < A.fleck * 0.2 * (1 + gen * 0.4)) {
@@ -775,7 +963,8 @@ export class SignalDsp {
           for (let x = x0; x < end; x++) Y[x] += 150 * (1 - (x - x0) / len);
         }
 
-        const cd = Math.round(A.cdx * sx);
+        const cd = Math.round((A.cdx + gen * 1.15 * (tp > 0 ? 1 : 0.35)) * sx);
+        const rQ = R + Math.round((tp === 0 && !ycClean ? 2 : 1) * sx);
         pI[0] = pQ[0] = 0;
         for (let x = 0; x < W; x++) {
           pI[x + 1] = pI[x] + I[x];
@@ -785,11 +974,12 @@ export class SignalDsp {
           let c = x - cd;
           if (c < 0) c = 0;
           else if (c >= W) c = W - 1;
-          const lo = c - R < 0 ? 0 : c - R;
-          const hi = c + R >= W ? W - 1 : c + R;
-          const k = hi - lo + 1;
-          tI[x] = (pI[hi + 1] - pI[lo]) / k;
-          tQ[x] = (pQ[hi + 1] - pQ[lo]) / k;
+          const loI = c - R < 0 ? 0 : c - R;
+          const hiI = c + R >= W ? W - 1 : c + R;
+          tI[x] = (pI[hiI + 1] - pI[loI]) / (hiI - loI + 1);
+          const loQ = c - rQ < 0 ? 0 : c - rQ;
+          const hiQ = c + rQ >= W ? W - 1 : c + rQ;
+          tQ[x] = (pQ[hiQ + 1] - pQ[loQ]) / (hiQ - loQ + 1);
         }
         const cbl = Math.min(0.94, A.cbleed * 0.75 + gen * 0.12);
         if (cbl > 0) {
@@ -846,8 +1036,8 @@ export class SignalDsp {
         }
 
         let v1 = 0, v2 = 0, v3 = 0;
-        const ln = A.lnoise * gMul * 40 * ng;
-        const cn = A.cnoise * gMul * 30 * ng;
+        const ln = A.lnoise * gMul * tpSnr * 40 * ng;
+        const cn = A.cnoise * gMul * tpSnr * 30 * ng;
         if (ln > 0 || cn > 0) {
           for (let x = 0; x < W; x++) {
             v1 = v1 * 0.6 + (this.rnd() - 0.5) * 0.8;
@@ -1099,6 +1289,12 @@ export class SignalDsp {
           buf[k + 3] = 255;
         }
       }
+      if ((A.crtSag || 0) > 0.01) {
+        const step = Math.max(1, W >> 4);
+        for (let x = 0; x < W; x += step) {
+          colorYSum += Math.max(0, Math.min(255, Y[x]));
+        }
+      }
 
       vY.set(Y.subarray(0, W));
       vI.set(I.subarray(0, W));
@@ -1114,6 +1310,16 @@ export class SignalDsp {
       this.agcState = this.agcState * 0.82 + avgY * 0.18;
     }
     this.lastGE = ge / H;
+    if ((A.crtSag || 0) > 0.01) {
+      const step = Math.max(1, W >> 4);
+      const rowSamples = Math.ceil(W / step);
+      const cnt = Math.max(1, H * rowSamples);
+      const avgNorm = Math.max(0, Math.min(1, colorYSum / (cnt * 255)));
+      this.colorHvSagState = this.colorHvSagState * 0.72 + avgNorm * 0.28;
+      this.colorHvSagVal = this.colorHvSagState * A.crtSag * 0.055;
+    } else {
+      this.colorHvSagVal = 0;
+    }
 
     if ((A.bwOn || 0) > 0.5) {
       this.applyVintageBw(sd, ntscOn || glitchOn || eventsRefHasActive(evs, t), t, frameIdx, A);

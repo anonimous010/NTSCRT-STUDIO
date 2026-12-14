@@ -460,7 +460,15 @@ export default function App() {
       processed = wasmOut || dsp.process(sd, t, A, frameIdx, eventsRef.current, ntscOn, glitchOn);
 
       let hvSag = 0;
-      if ((A.bwOn || 0) > 0.5 && (A.bwHvSag || 0) > 0.01) {
+      const sagAmount =
+        (A.bwOn || 0) > 0.5
+          ? (A.bwHvSag || 0) > 0.01
+            ? { scale: 0.075, amt: A.bwHvSag || 0, dspVal: dsp.bwHvSagVal }
+            : null
+          : (A.crtSag || 0) > 0.01
+          ? { scale: 0.055, amt: A.crtSag || 0, dspVal: dsp.colorHvSagVal }
+          : null;
+      if (sagAmount) {
         if (wasmOut) {
           let sum = 0;
           const step = Math.max(4, Math.floor(wasmOut.length / 256) & ~3);
@@ -469,9 +477,9 @@ export default function App() {
             sum += wasmOut[i];
             cnt++;
           }
-          hvSag = (sum / Math.max(1, cnt * 255)) * (A.bwHvSag || 0) * 0.075;
+          hvSag = (sum / Math.max(1, cnt * 255)) * sagAmount.amt * sagAmount.scale;
         } else {
-          hvSag = dsp.bwHvSagVal;
+          hvSag = sagAmount.dspVal;
         }
       }
 
@@ -1860,7 +1868,7 @@ export default function App() {
           </div>
 
           <small style={{ display: 'block', marginTop: 10 }}>
-            Pipeline: crop → downscale → NTSC/VHS (4:1:1 chroma, cross-color, AGC, oxide drops) → glitch events → custom text → CRT (mask + persistence + halation + glass). Tap ◆ beside any slider to key it at the playhead.
+            Pipeline: crop → downscale → RF (VSB/multipath/AWGN/AM impulse) → NTSC/VHS (CVBS vs Y/C, FM f²/sparklies, 4:1:1 chroma, 1H DOC) → glitch events → custom text → CRT (mask + HV sag + persistence + halation + glass). Tap ◆ beside any slider to key it at the playhead.
           </small>
         </main>
       </div>

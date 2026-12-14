@@ -89,6 +89,8 @@ pub struct SignalProcessor {
     q_line: Vec<f32>,
     t_buf: Vec<f32>,
     g_y: Vec<f32>,
+    g_i: Vec<f32>,
+    g_q: Vec<f32>,
     v_y: Vec<f32>,
     v_i: Vec<f32>,
     v_q: Vec<f32>,
@@ -116,6 +118,8 @@ pub struct SignalProcessor {
     has_bw_lag: bool,
     hv_sag_state: f32,
     pub bw_hv_sag_val: f32,
+    color_hv_sag_state: f32,
+    pub color_hv_sag_val: f32,
     scratches: [BwScratch; 10],
 
     rk: [f32; 9],
@@ -151,6 +155,8 @@ impl SignalProcessor {
             q_line: Vec::new(),
             t_buf: Vec::new(),
             g_y: Vec::new(),
+            g_i: Vec::new(),
+            g_q: Vec::new(),
             v_y: Vec::new(),
             v_i: Vec::new(),
             v_q: Vec::new(),
@@ -178,6 +184,8 @@ impl SignalProcessor {
             has_bw_lag: false,
             hv_sag_state: 0.0,
             bw_hv_sag_val: 0.0,
+            color_hv_sag_state: 0.0,
+            color_hv_sag_val: 0.0,
             scratches: [BwScratch::default(); 10],
             rk: [0.0; 9],
             rk_p: 0.0,
@@ -202,6 +210,8 @@ impl SignalProcessor {
         self.q_line.resize(len, 0.0);
         self.t_buf.resize(len, 0.0);
         self.g_y.resize(len, 0.0);
+        self.g_i.resize(len, 0.0);
+        self.g_q.resize(len, 0.0);
         self.v_y.resize(len, 0.0);
         self.v_i.resize(len, 0.0);
         self.v_q.resize(len, 0.0);
@@ -307,16 +317,20 @@ impl SignalProcessor {
         }
 
         let sx = w as f32 / 320.0;
-        let tp = if ntsc_on { (a.tape.round() as usize).min(3) } else { 0 };
+        let tp = if ntsc_on { (a.tape.round() as usize).min(4) } else { 0 };
         let per = (6.0 * sx).max(3.0);
         let gen = if ntsc_on { a.gen } else { 0.0 };
         let g_mul = 1.0 + gen * 0.45;
-        let tp_sm = [0.0, 0.12, 0.25, 0.45][tp];
+        let tp_sm = [0.0, 0.12, 0.24, 0.42, 0.04][tp];
         let sm = ((if ntsc_on { a.lsmear * g_mul } else { 0.0 }) * 0.7 + tp_sm).min(0.95);
-        let tp_clp = [0.0, 1.0, 2.0, 4.0][tp];
+        let tp_clp = [0.0, 1.0, 2.0, 4.0, 1.0][tp];
+        let tp_snr = [1.0, 1.0, 1.35, 1.65, 0.72][tp];
+        let tp_edge = [0.0, 0.08, 0.14, 0.22, 0.05][tp];
         let r_clp = if ntsc_on { ((a.clp * g_mul + tp_clp) * sx).round() as isize } else { 0 };
+        let yc_clean = a.yc_sep >= 0.5;
+        let rf_active = ntsc_on && a.rf_on >= 0.5;
         let sig = if glitch_on { a.sig } else { 1.0 };
-        let snow_p = (if ntsc_on { a.snow * (1.0 + gen * 0.6) } else { 0.0 }) + (1.0 - sig) * 0.3;
+        let snow_p = (if ntsc_on { a.snow * (1.0 + gen * 0.6) * tp_snr } else { 0.0 }) + (1.0 - sig) * 0.3;
         let kill = if sig < 0.4 { ((0.4 - sig) / 0.2).min(1.0) } else { 0.0 };
         let hs_r = if ntsc_on { (a.hs * h as f32 / 240.0).round() as usize } else { 0 };
         let wh_r = if ntsc_on { (a.hswh * h as f32).round() as usize } else { 0 };
@@ -327,6 +341,7 @@ impl SignalProcessor {
         let hd = (self.rnd() - 0.5) * 360.0;
         let ilace = a.interlace.round() as i32;
         let f_odd = (frame_idx & 1) as usize;
+        let mut color_y_sum = 0.0f64;
 
         let mut v_jit_off: isize = 0;
         if glitch_on && a.jit_v > 0.0 {
@@ -338,8 +353,13 @@ impl SignalProcessor {
         }
 
         let agc_amt = if ntsc_on { a.agc_pump } else { 0.0 };
+        let agc_flutter = if rf_active && agc_amt > 0.0 {
+            1.0 + (t * 21.5).sin() * 0.045 * agc_amt
+        } else {
+            1.0
+        };
         let agc_gain = if agc_amt > 0.0 {
-            (1.0 + ((118.0 - self.agc_state) / 145.0) * agc_amt).clamp(0.74, 1.38)
+            ((1.0 + ((118.0 - self.agc_state) / 145.0) * agc_amt) * agc_flutter).clamp(0.74, 1.38)
         } else {
             1.0
         };
@@ -541,7 +561,15 @@ impl SignalProcessor {
             }
 
             if ntsc_on {
-                xo += (y as f32 * 0.09 + t * 3.0).sin() * (a.edge * (1.0 + gen * 0.5)) * sx * 0.4;
+                let edge_eff = a.edge * (1.0 + gen * 0.5) + tp_edge * (1.0 + gen * 0.35);
+                xo += (y as f32 * 0.09 + t * 3.0).sin() * edge_eff * sx * 0.4;
+                if tp > 0 && (gen > 0.3 || a.edge > 0.2) {
+                    let top_lim = (h as f32 * 0.11).max(4.0);
+                    if (y as f32) < top_lim {
+                        let ff = 1.0 - (y as f32) / top_lim;
+                        xo += ff * ff * (a.edge * 0.65 + gen * 0.55) * sx * ((t * 6.5).sin() * 2.1 + (self.rnd() - 0.5) * 1.3);
+                    }
+                }
                 if hs_r > 0 && y >= yb1 {
                     ng += 1.5;
                 }
@@ -748,7 +776,137 @@ impl SignalProcessor {
             }
 
             if ntsc_on {
-                if a.comp > 0.0 {
+                // Step 2: RF / Antenna Link (VHF/UHF multipath, VSB Nyquist ramp, fine-tune detune, AWGN & AM impulse)
+                if rf_active {
+                    if a.ghost != 0.0 || a.ghost2 != 0.0 {
+                        self.g_y[..w].copy_from_slice(&self.y_line[..w]);
+                        self.g_i[..w].copy_from_slice(&self.i_line[..w]);
+                        self.g_q[..w].copy_from_slice(&self.q_line[..w]);
+                        let gb = (a.gblur * sx).round() as isize;
+                        if gb > 0 {
+                            self.p_i[0] = 0.0;
+                            for x in 0..w {
+                                self.p_i[x + 1] = self.p_i[x] + self.g_y[x];
+                            }
+                            for x in 0..w {
+                                let lo = (x as isize - gb).max(0) as usize;
+                                let hi = (x as isize + gb).min(w as isize - 1) as usize;
+                                self.t_buf[x] = (self.p_i[hi + 1] - self.p_i[lo]) / ((hi - lo + 1) as f32);
+                            }
+                        } else {
+                            self.t_buf[..w].copy_from_slice(&self.g_y[..w]);
+                        }
+                        if a.ghost != 0.0 {
+                            let d1 = (a.gdel * sx).round().max(1.0) as usize;
+                            let g1 = a.ghost * 0.6;
+                            let th1 = a.gdel * 0.37;
+                            let c1 = th1.cos();
+                            let s1 = th1.sin();
+                            let cg1 = a.ghost * 0.34;
+                            for x in d1..w {
+                                let src_x = x - d1;
+                                self.y_line[x] += g1 * self.t_buf[src_x];
+                                let gi = self.g_i[src_x];
+                                let gq = self.g_q[src_x];
+                                self.i_line[x] += cg1 * (gi * c1 - gq * s1);
+                                self.q_line[x] += cg1 * (gi * s1 + gq * c1);
+                            }
+                        }
+                        if a.ghost2 != 0.0 {
+                            let d2 = ((a.gdel * 1.75 + 4.0) * sx).round().max(2.0) as usize;
+                            let g2 = a.ghost2 * 0.48;
+                            let th2 = a.gdel * 0.63 + 1.1;
+                            let c2 = th2.cos();
+                            let s2 = th2.sin();
+                            let cg2 = a.ghost2 * 0.25;
+                            for x in d2..w {
+                                let src_x = x - d2;
+                                self.y_line[x] += g2 * self.t_buf[src_x];
+                                let gi = self.g_i[src_x];
+                                let gq = self.g_q[src_x];
+                                self.i_line[x] += cg2 * (gi * c2 - gq * s2);
+                                self.q_line[x] += cg2 * (gi * s2 + gq * c2);
+                            }
+                        }
+                    }
+
+                    if a.rf_vsb > 0.01 {
+                        let vsb_al = (1.0 - a.rf_vsb * 0.45).max(0.35);
+                        for x in 1..w {
+                            self.y_line[x] = self.y_line[x - 1] + (self.y_line[x] - self.y_line[x - 1]) * vsb_al;
+                        }
+                        self.t_buf[..w].copy_from_slice(&self.y_line[..w]);
+                        Self::ring_filter(&mut self.rk, &mut self.rk_p, &self.t_buf, &mut self.y_line, w, a.rf_vsb * 0.42, per);
+                    }
+
+                    if a.rf_tune.abs() > 0.005 {
+                        let det = a.rf_tune;
+                        let hue_rad = det * 42.0 * PI / 180.0;
+                        let hc = hue_rad.cos();
+                        let hs_sin = hue_rad.sin();
+                        for x in 0..w {
+                            let ii = self.i_line[x];
+                            let qq = self.q_line[x];
+                            self.i_line[x] = ii * hc - qq * hs_sin;
+                            self.q_line[x] = ii * hs_sin + qq * hc;
+                        }
+                        if det < 0.0 {
+                            let soft_al = (1.0 + det * 0.45).max(0.45);
+                            for x in 1..w {
+                                self.y_line[x] = self.y_line[x - 1] + (self.y_line[x] - self.y_line[x - 1]) * soft_al;
+                            }
+                        } else if w > 2 {
+                            let pk = det * 0.55;
+                            let mut prev_y = self.y_line[0];
+                            for x in 1..w {
+                                let cur = self.y_line[x];
+                                self.y_line[x] = cur + pk * (cur - prev_y);
+                                prev_y = cur;
+                            }
+                        }
+                        let beat_amp = det.abs() * 20.0;
+                        let beat_ph = y as f32 * 0.85 + t * 34.0;
+                        for x in 0..w {
+                            self.y_line[x] += (x as f32 * 0.54 + beat_ph).sin() * beat_amp;
+                        }
+                    }
+
+                    if a.rf_noise > 0.005 {
+                        let yn = a.rf_noise * 54.0 * ng;
+                        let cn_rf = a.rf_noise * 38.0 * ng;
+                        for x in 0..w {
+                            let gy = (self.rnd() + self.rnd() + self.rnd() - 1.5) * 1.15;
+                            let gi = (self.rnd() + self.rnd() - 1.0) * 1.25;
+                            let gq = (self.rnd() + self.rnd() - 1.0) * 1.25;
+                            self.y_line[x] += gy * yn;
+                            self.i_line[x] += gi * cn_rf;
+                            self.q_line[x] += gq * cn_rf;
+                        }
+                    }
+
+                    if a.rf_imp > 0.005 && w > 8 && self.rnd() < a.rf_imp * 0.28 {
+                        let spikes = 1 + (self.rnd() * 2.0) as usize;
+                        for _ in 0..spikes {
+                            let x0 = (self.rnd() * (w - 6) as f32) as usize;
+                            let len = 2 + (self.rnd() * 12.0 * sx) as usize;
+                            let end = (w - 3).min(x0 + len);
+                            let depth = 0.65 + self.rnd() * 0.35;
+                            for x in x0..end {
+                                let env = 1.0 - (x - x0) as f32 / (len.max(1) as f32);
+                                self.y_line[x] *= 1.0 - depth * (0.5 + 0.5 * env);
+                                self.i_line[x] *= 0.35;
+                                self.q_line[x] *= 0.35;
+                            }
+                            let tail_end = w.min(end + 3);
+                            for x in end..tail_end {
+                                self.y_line[x] = (self.y_line[x] + 68.0 * (1.0 - (x - end) as f32 / 3.0) * a.rf_imp).min(255.0);
+                            }
+                        }
+                    }
+                }
+
+                // Step 3 & 4: Composite CVBS multiplexing (bypassed on S-Video / S-VHS Y/C path)
+                if !yc_clean && a.comp > 0.0 {
                     let cm = a.comp;
                     let cb = if y > 0 { a.comb } else { 0.0 };
                     let ps = if ((y & 1) ^ f_odd) != 0 { -1.0f32 } else { 1.0f32 };
@@ -777,7 +935,7 @@ impl SignalProcessor {
                     self.p_comp[..w].copy_from_slice(&self.c_sig[..w]);
                 }
 
-                if a.cross_color > 0.0 && w > 3 {
+                if !yc_clean && a.cross_color > 0.0 && w > 3 {
                     let ps_c = if ((y & 1) ^ f_odd) != 0 { -1.0f32 } else { 1.0f32 };
                     let cc_gain = a.cross_color * 0.85 * g_mul;
                     for x in 2..(w - 1) {
@@ -811,6 +969,36 @@ impl SignalProcessor {
                 }
                 Self::ring_filter(&mut self.rk, &mut self.rk_p, &self.t_buf, &mut self.y_line, w, a.ring * 1.5, per);
 
+                // VHS FM Luminance: f^2 triangular high-frequency noise & edge overmodulation sparklies
+                if a.fm_noise > 0.005 {
+                    let fm_amp = a.fm_noise * tp_snr * g_mul * 36.0 * ng;
+                    let mut prev_fm = (self.rnd() + self.rnd() - 1.0) * 1.25;
+                    for x in 0..w {
+                        let cur_fm = (self.rnd() + self.rnd() - 1.0) * 1.25;
+                        let diff_fm = cur_fm - prev_fm;
+                        prev_fm = cur_fm;
+                        self.y_line[x] += diff_fm * fm_amp;
+                    }
+                }
+                if a.fm_sparkle > 0.005 && w > 4 {
+                    let sp_prob = a.fm_sparkle * 0.16 * g_mul;
+                    let mut x = 1;
+                    while x < w - 1 {
+                        let edge = self.y_line[x] - self.y_line[x - 1];
+                        if edge.abs() > 36.0 && self.rnd() < sp_prob {
+                            let slen = 1 + (self.rnd() * 3.5 * sx) as usize;
+                            let sval = if edge > 0.0 { 248.0 } else { 10.0 };
+                            let end = (x + slen).min(w);
+                            for k in x..end {
+                                self.y_line[k] = sval;
+                            }
+                            x = end + 1;
+                        } else {
+                            x += 1;
+                        }
+                    }
+                }
+
                 if a.bstreak > 0.0 {
                     let mut dr = 0.0f32;
                     let bs = a.bstreak * 0.75;
@@ -834,7 +1022,7 @@ impl SignalProcessor {
                         }
                     }
                 }
-                if a.ghost != 0.0 {
+                if !rf_active && (a.ghost != 0.0 || a.ghost2 != 0.0) {
                     self.g_y[..w].copy_from_slice(&self.y_line[..w]);
                     let d = (a.gdel * sx).round() as usize;
                     let gb = (a.gblur * sx).round() as isize;
@@ -848,12 +1036,18 @@ impl SignalProcessor {
                             let hi = (x as isize + gb).min(w as isize - 1) as usize;
                             self.t_buf[x] = (self.p_i[hi + 1] - self.p_i[lo]) / ((hi - lo + 1) as f32);
                         }
+                    } else {
+                        self.t_buf[..w].copy_from_slice(&self.g_y[..w]);
+                    }
+                    if a.ghost != 0.0 {
                         for x in d..w {
                             self.y_line[x] += a.ghost * 0.6 * self.t_buf[x - d];
                         }
-                    } else {
-                        for x in d..w {
-                            self.y_line[x] += a.ghost * 0.6 * self.g_y[x - d];
+                    }
+                    if a.ghost2 != 0.0 {
+                        let d2 = ((a.gdel * 1.75 + 4.0) * sx).round().max(2.0) as usize;
+                        for x in d2..w {
+                            self.y_line[x] += a.ghost2 * 0.48 * self.t_buf[x - d2];
                         }
                     }
                 }
@@ -866,7 +1060,8 @@ impl SignalProcessor {
                     }
                 }
 
-                let cd = (a.cdx * sx).round() as isize;
+                let cd = ((a.cdx + gen * 1.15 * if tp > 0 { 1.0 } else { 0.35 }) * sx).round() as isize;
+                let rq_clp = r_clp + if tp == 0 && !yc_clean { (2.0 * sx).round() as isize } else { (1.0 * sx).round() as isize };
                 self.p_i[0] = 0.0;
                 self.p_q[0] = 0.0;
                 for x in 0..w {
@@ -875,11 +1070,14 @@ impl SignalProcessor {
                 }
                 for x in 0..w {
                     let c = (x as isize - cd).clamp(0, w as isize - 1);
-                    let lo = (c - r_clp).max(0) as usize;
-                    let hi = (c + r_clp).min(w as isize - 1) as usize;
-                    let k = (hi - lo + 1) as f32;
-                    self.t_i[x] = (self.p_i[hi + 1] - self.p_i[lo]) / k;
-                    self.t_q[x] = (self.p_q[hi + 1] - self.p_q[lo]) / k;
+                    let loi = (c - r_clp).max(0) as usize;
+                    let hii = (c + r_clp).min(w as isize - 1) as usize;
+                    let ki = (hii - loi + 1) as f32;
+                    self.t_i[x] = (self.p_i[hii + 1] - self.p_i[loi]) / ki;
+                    let loq = (c - rq_clp).max(0) as usize;
+                    let hiq = (c + rq_clp).min(w as isize - 1) as usize;
+                    let kq = (hiq - loq + 1) as f32;
+                    self.t_q[x] = (self.p_q[hiq + 1] - self.p_q[loq]) / kq;
                 }
                 let cbl = (a.cbleed * 0.75 + gen * 0.12).min(0.94);
                 if cbl > 0.0 {
@@ -931,8 +1129,8 @@ impl SignalProcessor {
                     }
                 }
                 let (mut v1, mut v2, mut v3) = (0.0f32, 0.0f32, 0.0f32);
-                let ln = a.lnoise * g_mul * 40.0 * ng;
-                let cn = a.cnoise * g_mul * 30.0 * ng;
+                let ln = a.lnoise * g_mul * tp_snr * 40.0 * ng;
+                let cn = a.cnoise * g_mul * tp_snr * 30.0 * ng;
                 for x in 0..w {
                     v1 = v1 * 0.6 + (self.rnd() - 0.5) * 0.8;
                     v2 = v2 * 0.8 + (self.rnd() - 0.5) * 0.6;
@@ -1233,6 +1431,14 @@ impl SignalProcessor {
                     self.buf[k + 3] = 255;
                 }
             }
+            if a.crt_sag > 0.01 {
+                let step = (w >> 4).max(1);
+                let mut x = 0;
+                while x < w {
+                    color_y_sum += self.y_line[x].clamp(0.0, 255.0) as f64;
+                    x += step;
+                }
+            }
 
             self.v_y[..w].copy_from_slice(&self.y_line[..w]);
             self.v_i[..w].copy_from_slice(&self.i_line[..w]);
@@ -1248,6 +1454,16 @@ impl SignalProcessor {
             self.agc_state = self.agc_state * 0.82 + avg_y * 0.18;
         }
         self.last_ge = ge / h as f32;
+        if a.crt_sag > 0.01 {
+            let step = (w >> 4).max(1);
+            let row_samples = (w + step - 1) / step;
+            let cnt = (h.max(1) * row_samples) as f64;
+            let avg_norm = (color_y_sum / (cnt.max(1.0) * 255.0)).clamp(0.0, 1.0) as f32;
+            self.color_hv_sag_state = self.color_hv_sag_state * 0.72 + avg_norm * 0.28;
+            self.color_hv_sag_val = self.color_hv_sag_state * a.crt_sag * 0.055;
+        } else {
+            self.color_hv_sag_val = 0.0;
+        }
 
         if a.bw_on > 0.5 {
             let t64 = t as f64;
@@ -1800,5 +2016,52 @@ mod tests {
         let out = proc.process_frame(&src, 0.5, 1, 7919, &params, &[], true, true);
         assert_eq!(out.len(), 64 * 48 * 4);
         assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn rf_and_svhs_yc_modes_behave_distinctly() {
+        let w = 64;
+        let h = 48;
+        let mut src = vec![255u8; w * h * 4];
+        // Sharp vertical color bar transition in center
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if x < w / 2 {
+                    src[i] = 220;
+                    src[i + 1] = 30;
+                    src[i + 2] = 30;
+                } else {
+                    src[i] = 30;
+                    src[i + 1] = 220;
+                    src[i + 2] = 220;
+                }
+            }
+        }
+
+        let mut rf_params = NtscrtParams::default();
+        rf_params.rf_on = 1.0;
+        rf_params.rf_vsb = 0.5;
+        rf_params.rf_tune = 0.4;
+        rf_params.rf_noise = 0.3;
+        rf_params.rf_imp = 0.4;
+        rf_params.ghost = 0.5;
+        rf_params.ghost2 = -0.3;
+        rf_params.crt_sag = 0.6;
+
+        let mut proc_rf = SignalProcessor::new(w, h);
+        let out_rf = proc_rf.process_frame(&src, 0.25, 2, 1234, &rf_params, &[], true, true).to_vec();
+        assert_eq!(out_rf.len(), w * h * 4);
+        assert!(proc_rf.color_hv_sag_val > 0.0);
+
+        let mut svhs_params = NtscrtParams::default();
+        svhs_params.yc_sep = 1.0;
+        svhs_params.tape = 4.0;
+        svhs_params.fm_noise = 0.2;
+        svhs_params.fm_sparkle = 0.2;
+        let mut proc_svhs = SignalProcessor::new(w, h);
+        let out_svhs = proc_svhs.process_frame(&src, 0.25, 2, 1234, &svhs_params, &[], true, true).to_vec();
+        assert_eq!(out_svhs.len(), w * h * 4);
+        assert_ne!(out_rf, out_svhs);
     }
 }
